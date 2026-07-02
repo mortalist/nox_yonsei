@@ -1,0 +1,162 @@
+"""Gemini 로 이미지/텍스트 분석 → 중요도 점수 + 한국어 캡션 + 이미지 생성 프롬프트.
+
+신 SDK(google-genai) 사용. response_schema(Pydantic)로 구조화된 JSON 을 강제한다.
+모델: gemini-2.5-flash (환경변수 GEMINI_TEXT_MODEL 로 override 가능).
+
+단독 실행: python3 processors/gemini_vision.py  (샘플 텍스트로 테스트)
+"""
+import os
+import sys
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
+
+# 매연 동아리 페르소나 + 중요도 기준을 담은 시스템 지침
+SYSTEM_PROMPT = """\
+너는 연세대 F1/모터스포츠 동아리 '매연'의 인스타그램 운영 담당자다.
+주어진 F1 관련 뉴스/포스트(제목, 요약, 이미지)를 분석해서 아래 JSON 을 생성한다.
+
+[중요도 importance] 1~10 정수
+- 9-10: 레이스 결과, 우승, 챔피언십 결정
+- 7-8: 예선 결과, 폴포지션, 드라이버 이적/계약
+- 5-6: 연습 세션, 팀 업데이트, 차량 업그레이드
+- 3-4: 일반 뉴스, 인터뷰
+- 1-2: 홍보성/광고성 콘텐츠
+
+[card_title] 카드 이미지 위에 얹을 짧고 강렬한 **한국어** 헤드라인.
+  - 타겟은 연세대 F1 팬 한국 학생 → 반드시 한국어 (외국 인명/팀명은 한글 표기: Verstappen→베르스타펜, Ferrari→페라리 등)
+  - 최대 2줄, 한 줄 12자 내외로 임팩트 있게. 신문 헤드라인처럼 간결하게.
+  - 예: "베르스타펜, 모나코 우승", "알론소, 애스턴마틴 미래 일축"
+
+[scene_description] 이미지 생성을 위한 영어 장면 묘사.
+  뉴스의 실제 상황(어떤 팀/차량, 어느 서킷, 무슨 동작·순간, 날씨, 분위기)을 구체적으로.
+  예: "Aston Martin Formula 1 car in dark green livery cornering hard at Hungaroring, sunny afternoon, tension"
+
+[caption] 한국어 인스타그램 캡션. **정보 전달이 우선, 팬 감성은 절제한다.**
+  - 먼저 핵심 사실을 구체적으로 전달: 누가·무엇을·언제/어디서·결과나 수치·핵심 발언 요지.
+    **본문(요약)에 실제로 있는 사실만 사용**하고, 없는 내용·추측·수치는 지어내지 않는다.
+  - 티저(예: "~라고 예상했네요")를 되풀이하지 말고, 본문의 구체적 맥락(배경·이유·다음 일정 등)을 담는다.
+  - 톤: 동아리 공식 계정답게 **차분하고 정돈된 존댓말**. 친근하되 과한 구어체·감탄사·수사의문문("~겠죠?")은 피한다.
+  - 이모지는 0~2개로 절제. 응원·감정 표현은 마지막 1문장 이내로.
+  - 분량 200~300자 (사실을 충분히 담되 장황하지 않게).
+  - **가독성을 위해 문단을 나눈다.** 다음 구조로, 각 블록 사이를 **빈 줄(\\n\\n)**로 띄운다:
+      1) 리드: 핵심을 담은 한 문장 (단독 줄)
+      2) 본문: 1~2개 문단 (배경·이유·수치·발언·다음 일정 등)
+      3) 해시태그 줄
+    한 문단은 2~3문장 이내로 짧게. (예시 형식)
+      "페레즈가 캐딜락 합류 후 자신감을 되찾았다고 밝혔습니다.\\n\\n2024년 레드불에서 …8위에 그친 뒤, 새 팀에서 …돌아왔다고 전했습니다. …레이스 페이스가 견고하다고 평가했습니다.\\n\\n#F1 #포뮬러원 #매연 #페레즈 #캐딜락"
+  - 해시태그 4~6개 (#F1 #포뮬러원 #매연 + 관련 팀/드라이버/그랑프리 태그).
+
+[imagen_prompt] 뉴스 내용을 **시각적으로 정확히** 담는 영어 이미지 생성 프롬프트.
+  - scene_description 의 실제 상황(팀 대표 컬러의 차량, 서킷·피트·포디움 등 장소, 동작·순간, 날씨, 분위기)을 **구체적이고 사실적으로** 묘사한다.
+  - 스타일: **사실적인 시네마틱 모터스포츠 사진/에디토리얼 일러스트**. (abstract·neon 남용 금지 — 실제 F1 장면처럼)
+  - 저작권 보호: 실제 팀/스폰서 **로고·읽을 수 있는 텍스트·특정 실존 인물 얼굴은 넣지 않는다.** 드라이버는 헬멧 착용으로 표현. 팀 대표 컬러는 사용 가능.
+  - 예: "A dark green Formula 1 car cornering at speed on a sunny circuit, helmeted driver, dynamic motion blur, dramatic natural light, cinematic editorial motorsport photography, realistic"
+
+[post_type] "feed" 또는 "story" (특별히 스토리성이 아니면 "feed")
+
+[dedup_key] 이 뉴스가 다루는 **사건 자체**를 식별하는 정규화된 영어 슬러그.
+  - 목적: 여러 매체·여러 언어(한국어/영어)가 **같은 사건**을 보도해도 **동일한 키**가 나오게 해 중복을 제거한다.
+  - 형식: 소문자 + 하이픈. 핵심 요소만: (드라이버/팀) + (이벤트/장소) + (행위/결과) + (연도).
+  - 매체명·표현·문장은 배제하고 사건의 본질만. 같은 사건이면 반드시 같은 키가 되도록 최소·일관되게.
+  - 예: "verstappen-2026-british-gp-win", "hamilton-ferrari-2026-contract-signed",
+        "ferrari-2026-monaco-upgrade", "fia-2027-engine-rules-change"
+"""
+
+
+class Analysis(BaseModel):
+    importance: int = Field(ge=1, le=10)
+    card_title: str          # 카드에 얹을 짧은 한국어 헤드라인
+    scene_description: str
+    caption: str
+    imagen_prompt: str
+    post_type: str = "feed"
+    dedup_key: str = ""      # 같은 사건이면 매체·언어 무관 동일한 정규화 영어 슬러그
+
+
+def _client():
+    from google import genai
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY 가 .env 에 없습니다.")
+    return genai.Client(api_key=api_key)
+
+
+def _load_image_bytes(image_url: str | None, local_image_path: str | None):
+    """이미지 바이트와 mime 타입 반환. 없으면 (None, None)."""
+    if local_image_path and Path(local_image_path).exists():
+        data = Path(local_image_path).read_bytes()
+        return data, "image/jpeg"
+    if image_url:
+        try:
+            resp = requests.get(image_url, timeout=15)
+            if resp.ok and resp.content:
+                mime = resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
+                if not mime.startswith("image"):
+                    mime = "image/jpeg"
+                return resp.content, mime
+        except requests.RequestException as e:
+            print(f"[gemini] 이미지 다운로드 실패: {e}", file=sys.stderr)
+    return None, None
+
+
+def analyze(title: str, summary: str,
+            image_url: str | None = None,
+            local_image_path: str | None = None) -> Analysis:
+    """제목/요약(+이미지)을 분석해 Analysis 반환."""
+    from google.genai import types
+
+    client = _client()
+    parts: list = []
+
+    img_bytes, mime = _load_image_bytes(image_url, local_image_path)
+    if img_bytes:
+        parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+
+    parts.append(
+        f"[제목]\n{title}\n\n[요약]\n{summary}\n\n"
+        "위 내용(및 이미지가 있다면 이미지)을 분석해 JSON 을 생성해줘."
+    )
+
+    resp = client.models.generate_content(
+        model=TEXT_MODEL,
+        contents=parts,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=Analysis,
+            temperature=0.8,
+        ),
+    )
+    result = resp.parsed
+    if result is None:
+        # 안전망: 파싱 실패 시 raw JSON 문자열을 직접 검증
+        result = Analysis.model_validate_json(resp.text)
+    return result
+
+
+if __name__ == "__main__":
+    sample_title = "Verstappen wins dramatic Monaco Grand Prix after late safety car"
+    sample_summary = (
+        "Max Verstappen held off a late charge from Lando Norris to win "
+        "the Monaco Grand Prix, extending his championship lead. Charles "
+        "Leclerc finished third for Ferrari in front of his home crowd."
+    )
+    print(f"모델: {TEXT_MODEL}")
+    print("분석 중...\n")
+    a = analyze(sample_title, sample_summary)
+    print(f"importance      : {a.importance}")
+    print(f"card_title(한글) : {a.card_title}")
+    print(f"dedup_key       : {a.dedup_key}")
+    print(f"post_type       : {a.post_type}")
+    print(f"scene_description: {a.scene_description}")
+    print(f"imagen_prompt   : {a.imagen_prompt}")
+    print(f"\ncaption:\n{a.caption}")

@@ -1,0 +1,127 @@
+"""수집된 아이템 공통 처리 파이프라인.
+
+각 아이템: Gemini 분석 → 중요도 필터 → 이미지 생성 → 카드 제작 → DB enqueue(pending).
+run_rss.py 와 run_instagram.py 가 공유한다.
+"""
+import os
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+load_dotenv(ROOT / ".env")
+
+import db  # noqa: E402
+import newslog  # noqa: E402
+from processors import gemini_vision  # noqa: E402
+
+
+def _clean(v: str | None) -> str:
+    return v.split("#", 1)[0].strip() if v else ""
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = _clean(os.getenv(name))
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+MIN_IMPORTANCE = _env_int("MIN_IMPORTANCE", 4)
+# 실행당 최대 신규 enqueue 건수 — 비용 급증·디스코드 알림 폭주 방지
+# (중복 병합/스킵은 카운트하지 않음 → 새 승인 요청 개수만 상한)
+MAX_ITEMS_PER_RUN = _env_int("MAX_ITEMS_PER_RUN", 5)
+# 이미 포스팅/승인된 사건을 재게시 차단하는 기간(일)
+DEDUP_WINDOW_DAYS = _env_int("DEDUP_WINDOW_DAYS", 7)
+
+
+def _norm_title_key(title: str) -> str:
+    """dedup_key 가 비었을 때의 폴백: 제목을 소문자·영숫자 슬러그로 정규화."""
+    import re
+    slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")
+    return slug[:80]
+
+
+def process_items(items: list[dict], limit: int | None = None) -> int:
+    """아이템들을 처리해 pending 큐에 넣는다. enqueue 한 개수 반환.
+
+    limit(기본 MAX_ITEMS_PER_RUN)만큼 enqueue 되면 나머지는 이번 실행에서 건너뜀
+    (다음 실행 때 다시 수집됨 — mark_seen 안 함).
+    """
+    cap = limit if limit is not None else MAX_ITEMS_PER_RUN
+    queued = 0
+    for it in items:
+        if queued >= cap:
+            print(f"[pipe] 이번 실행 상한({cap}) 도달 — 나머지 {len(items)-items.index(it)}건 다음 실행으로")
+            break
+        title = it.get("title") or ""
+        summary = it.get("summary") or ""
+        img_ref = it.get("original_image_url")
+
+        # 1) Gemini 분석 (이미지 URL 또는 로컬 경로)
+        local_path = img_ref if (img_ref and Path(str(img_ref)).exists()) else None
+        image_url = None if local_path else img_ref
+        try:
+            analysis = gemini_vision.analyze(title, summary,
+                                             image_url=image_url,
+                                             local_image_path=local_path)
+        except Exception as e:  # noqa: BLE001
+            print(f"[pipe] 분석 실패, 스킵: {title[:40]} ({e})", file=sys.stderr)
+            continue
+
+        card_title = (analysis.card_title or "").strip() or title
+        dedup_key = (analysis.dedup_key or "").strip() or _norm_title_key(title)
+        log_item = {
+            "source": it["source"], "source_url": it.get("source_url"),
+            "importance": analysis.importance, "dedup_key": dedup_key,
+            "title": card_title,
+        }
+
+        # 2) 중요도 필터
+        if analysis.importance < MIN_IMPORTANCE:
+            print(f"[pipe] 중요도 {analysis.importance} < {MIN_IMPORTANCE}, 스킵: {title[:40]}")
+            newslog.log_collected(log_item, "LOW-IMP")
+            db.mark_seen(it["item_id"], it["source"])  # 다시 처리 안 하도록
+            continue
+
+        # 3) 내용 중복제거 — 같은 사건(dedup_key)이 이미 있으면 분기
+        dup = db.find_active_duplicate(dedup_key, within_days=DEDUP_WINDOW_DAYS)
+        if dup is not None:
+            if dup["status"] in ("approved", "posted"):
+                # 이미 승인/게시된 사건 → 디스코드까지 안 보냄
+                print(f"[pipe] 재게시 차단(#{dup['id']} {dup['status']}): {title[:40]}")
+                newslog.log_collected(log_item, "DUP-POSTED")
+            else:
+                # 아직 승인 안 됨(pending/notified) → 기존 항목에 출처만 덧붙임
+                added = db.append_source(dup["id"], it["source"], it.get("source_url") or "")
+                tag = f"MERGED→#{dup['id']}" if added else f"DUP-QUEUED→#{dup['id']}"
+                print(f"[pipe] 출처 병합({tag}): {title[:40]}")
+                newslog.log_collected(log_item, tag)
+            db.mark_seen(it["item_id"], it["source"])
+            continue
+
+        # 4) 신규 enqueue — 이미지 생성은 승인 후로 미룸(비용 절감).
+        #    imagen_prompt 를 저장해 두었다가 승인 시 생성한다.
+        #    title 은 한국어 헤드라인(card_title) → 디스코드 알림도 한글.
+        row_id = db.enqueue({
+            "item_id": it["item_id"],
+            "source": it["source"],
+            "source_url": it.get("source_url"),
+            "title": card_title,
+            "summary": summary,
+            "original_image_url": image_url or img_ref,  # 승인 미리보기용(원본 썸네일)
+            "imagen_prompt": analysis.imagen_prompt or analysis.scene_description,
+            "caption": analysis.caption,
+            "importance": analysis.importance,
+            "post_type": analysis.post_type or "feed",
+            "dedup_key": dedup_key,
+        })
+        db.mark_seen(it["item_id"], it["source"])
+        queued += 1
+        newslog.log_collected(log_item, "NEW")
+        print(f"[pipe] queued #{row_id} (중요도 {analysis.importance}): {title[:50]}")
+
+    return queued

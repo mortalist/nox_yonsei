@@ -1,0 +1,12 @@
+.venv/
+.env
+nox.db
+nox.db-wal
+nox.db-shm
+ig_session.json
+media/
+logs/
+__pycache__/
+*.pyc
+secret.py
+.claude/

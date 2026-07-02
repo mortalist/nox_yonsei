@@ -1,0 +1,14 @@
+# --- 매연 Instagram 봇 의존성 ---
+# 스크래핑
+feedparser>=6.0.11
+instagrapi>=2.18.1
+# Google Gemini / Nano Banana (신 SDK, google-generativeai는 폐기됨)
+google-genai>=1.0.0
+# 이미지 처리
+Pillow>=10.0.0
+# Discord 승인 봇 (인터랙티브 버튼)
+discord.py>=2.7.1
+# HTTP / 유틸
+requests>=2.32.0
+python-dotenv>=1.0.0
+pydantic>=2.0.0

@@ -19,6 +19,9 @@ import db  # noqa: E402
 from processors import imagen, card_maker  # noqa: E402
 from publishers import graph_api  # noqa: E402
 
+# 해시태그 뒤에 항상 붙는 고정 고지 (AI 이미지 자동생성 안내)
+AI_DISCLAIMER = "해당 이미지는 ai로 자동생성 되었습니다."
+
 
 def _clean(v: str | None) -> str:
     return v.split("#", 1)[0].strip() if v else ""
@@ -44,15 +47,20 @@ def produce_and_publish(item: dict) -> dict:
     """
     qid = item["id"]
 
-    # 1) 이미지 생성 (실패 시 None → 카드 폴백)
-    gen_path = imagen.generate_image(item.get("imagen_prompt") or item.get("title") or "")
+    # 1) 이미지 생성 (이미 이전 시도에서 생성된 이미지가 남아있으면 재사용 —
+    #    run_publish.py 재시도 때마다 Imagen 을 다시 호출해 비용이 새는 것을 방지)
+    gen_path = item.get("generated_image_path")
+    if not gen_path or not Path(gen_path).exists():
+        gen_path = imagen.generate_image(item.get("imagen_prompt") or item.get("title") or "")
 
     # 2) 카드 제작 (한국어 제목 오버레이)
     card_path = card_maker.make_card(gen_path, item.get("title") or "", item.get("caption"))
     db.record_media(qid, gen_path, card_path)
 
-    # 3) 게시
+    # 3) 게시 (해시태그 뒤에 AI 고지 문구를 항상 덧붙임)
     caption = item.get("caption") or item.get("title") or ""
+    if AI_DISCLAIMER not in caption:
+        caption = f"{caption}\n\n{AI_DISCLAIMER}".strip()
     backend = choose_backend()
     media_id = None
     if backend == "graph":

@@ -13,9 +13,11 @@ status 흐름:
     posted    : 인스타그램 게시 완료
 """
 import json
+import re
 import sqlite3
 import secrets
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "nox.db"
@@ -83,6 +85,7 @@ def init_db():
             "extra_sources": "TEXT",
             "discord_message_id": "TEXT",
             "needs_update": "INTEGER DEFAULT 0",
+            "reject_reason": "TEXT",
         }.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE post_queue ADD COLUMN {col} {ddl}")
@@ -162,6 +165,49 @@ def find_active_duplicate(dedup_key: str, within_days: int = 7) -> dict | None:
             LIMIT 1
         """, (dedup_key, cutoff)).fetchone()
         return dict(row) if row else None
+
+
+def _norm_for_similarity(title: str) -> str:
+    return re.sub(r"\s+", " ", (title or "").strip().lower())
+
+
+def find_similar_open(title: str, within_hours: int = 12,
+                       threshold: float = 0.72) -> dict | None:
+    """dedup_key 완전 일치를 놓친 비슷한 제목의 미승인 항목을 퍼지 매칭으로 찾는다.
+
+    - pending/notified 상태만 대상(이미 승인/게시된 건 완전 일치만 신뢰).
+    - within_hours 이내 생성된 항목만 비교(오탐 축소).
+    - SequenceMatcher 유사도가 threshold 이상인 것 중 가장 유사한 1건 반환.
+    """
+    norm_title = _norm_for_similarity(title)
+    if not norm_title:
+        return None
+    cutoff = (datetime.now() - timedelta(hours=within_hours)).isoformat()
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT * FROM post_queue
+            WHERE status IN ('pending', 'notified') AND created_at >= ?
+        """, (cutoff,)).fetchall()
+    best, best_ratio = None, threshold
+    for row in rows:
+        ratio = SequenceMatcher(None, norm_title, _norm_for_similarity(row["title"])).ratio()
+        if ratio >= best_ratio:
+            best, best_ratio = row, ratio
+    return dict(best) if best else None
+
+
+def supersede(queue_id: int):
+    """퍼지 매칭으로 더 최신 뉴스에 병합된 이전 항목을 자동 거절 처리.
+
+    Discord 갱신 루프(needs_update)가 이 상태 변화를 감지해 메시지를 편집하도록
+    needs_update=1 도 함께 세팅한다.
+    """
+    with get_conn() as conn:
+        conn.execute("""
+            UPDATE post_queue
+            SET status = 'rejected', reject_reason = 'superseded', needs_update = 1
+            WHERE id = ?
+        """, (queue_id,))
 
 
 def get_sources(item: dict) -> list[dict]:

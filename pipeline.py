@@ -36,6 +36,8 @@ MIN_IMPORTANCE = _env_int("MIN_IMPORTANCE", 4)
 MAX_ITEMS_PER_RUN = _env_int("MAX_ITEMS_PER_RUN", 5)
 # 이미 포스팅/승인된 사건을 재게시 차단하는 기간(일)
 DEDUP_WINDOW_DAYS = _env_int("DEDUP_WINDOW_DAYS", 7)
+# dedup_key 완전 일치를 놓친 비슷한 미승인 뉴스를 찾는 시간창(시간)
+SIMILAR_WINDOW_HOURS = _env_int("SIMILAR_WINDOW_HOURS", 12)
 
 
 def _norm_title_key(title: str) -> str:
@@ -89,6 +91,16 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
 
         # 3) 내용 중복제거 — 같은 사건(dedup_key)이 이미 있으면 분기
         dup = db.find_active_duplicate(dedup_key, within_days=DEDUP_WINDOW_DAYS)
+        superseded_sources = []
+        if dup is None:
+            # dedup_key 완전 일치는 없지만 제목이 비슷한 미승인 건이 있는지 확인
+            # (같은 사건을 매체마다 Gemini가 다른 슬러그로 뽑은 경우 보완)
+            similar = db.find_similar_open(card_title, within_hours=SIMILAR_WINDOW_HOURS)
+            if similar is not None:
+                superseded_sources = db.get_sources(similar)
+                db.supersede(similar["id"])
+                print(f"[pipe] 유사 뉴스 자동거절(#{similar['id']} → 신규로 교체): {title[:40]}")
+                newslog.log_collected(log_item, f"SUPERSEDE→#{similar['id']}")
         if dup is not None:
             if dup["status"] in ("approved", "posted"):
                 # 이미 승인/게시된 사건 → 디스코드까지 안 보냄
@@ -119,6 +131,8 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
             "post_type": analysis.post_type or "feed",
             "dedup_key": dedup_key,
         })
+        for s in superseded_sources:
+            db.append_source(row_id, s.get("source", ""), s.get("url", ""))
         db.mark_seen(it["item_id"], it["source"])
         queued += 1
         newslog.log_collected(log_item, "NEW")

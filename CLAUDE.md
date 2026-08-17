@@ -1,0 +1,78 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+연세대 F1 동아리 **매연**의 Instagram 자동 운영 봇. F1 뉴스를 수집→Gemini 분석→Discord 승인→Graph API 게시까지 자동화하며, 라즈베리파이에서 cron + systemd 유저 서비스로 상시 구동된다. 코드·주석·로그는 모두 한국어다.
+
+상세 운영 현황·의사결정은 `SETUP_STATUS.md`(살아있는 런북), 전체 플로우·환경변수 표는 `README.md` 참고. `IMPLEMENTATION_PROMPT.md`는 최초 스펙으로 실제 구현과 다른 부분이 많다.
+
+## 자주 쓰는 명령
+
+가상환경은 `.venv/`. 모든 실행은 `.venv/bin/python` 으로 한다.
+
+```bash
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python db.py                        # DB 초기화 + 컬럼 마이그레이션 (WAL). 스키마 변경 시 필수
+```
+
+모듈 단독 테스트 (각 파일의 `__main__` 이 샘플로 실행 — 별도 테스트 프레임워크 없음):
+
+```bash
+.venv/bin/python scrapers/rss.py              # RSS 수집 (키 불필요)
+.venv/bin/python processors/gemini_vision.py  # 분석 + dedup_key (GEMINI_API_KEY 필요)
+.venv/bin/python processors/imagen.py         # 이미지 생성 (GEMINI_API_KEY, 유료)
+.venv/bin/python processors/card_maker.py     # Pillow 카드 제작 (키 불필요)
+.venv/bin/python run_rss.py                   # 수집→분석→중복제거→pending E2E
+```
+
+운영 (봇은 systemd 유저 서비스 `nox-bot`):
+
+```bash
+systemctl --user restart nox-bot     # 코드 변경 후 반드시 재시작해야 반영됨
+journalctl --user -u nox-bot -f      # 실시간 로그
+cat logs/collected-$(date +%F).md    # 오늘 수집·중복처리 내역
+cat logs/approved-$(date +%F).md     # 오늘 승인 내역
+```
+
+## 아키텍처: 반드시 이해해야 할 것
+
+**두 종류의 프로세스가 SQLite(`nox.db`, WAL 모드)를 큐로 공유한다.** cron 스크립트가 writer, 상시 봇이 poller. WAL과 `busy_timeout` 덕에 서로 블로킹하지 않는다 (`db.py:get_conn`).
+
+- **Writer (cron):** `run_rss.py` / `run_instagram.py` → `pipeline.process_items()` → `pending` 적재.
+- **Poller (systemd):** `discord_bot.py` 가 5분마다 `pending` 을 폴링해 승인 카드 전송, 버튼 클릭 시 즉시 게시.
+- **Fallback (cron):** `run_publish.py` 가 게시 실패로 `approved` 에 남은 건을 재시도.
+
+상태 흐름: `pending → notified → approved → posted`. 게시 실패 시 `approved` 로 **유지**되어 `run_publish` 배치가 재시도하는 게 핵심 안전망이다.
+
+### 이미지 생성은 승인 후로 지연된다 (비용 절감)
+
+이미지 생성은 장당 ~$0.04–0.07. 그래서 **수집 시점엔 `imagen_prompt`(영어 프롬프트)만 DB에 저장**하고, 실제 생성은 승인 순간에만 한다. 이 게시 로직은 `publisher_core.produce_and_publish()` 한 곳에 있고 **두 곳에서 공유**된다: `discord_bot.py`(승인 버튼 즉시) + `run_publish.py`(배치 폴백). 승인 전 Discord 미리보기는 원본 기사 썸네일(`original_image_url`)이다. 게시 파이프라인 수정 시 `publisher_core` 만 고치면 두 경로에 반영된다.
+
+### 2단 중복제거 (URL + 사건)
+
+같은 F1 사건을 여러 매체가 보도해도 알람이 하나만 뜨게 하는 핵심 로직 (`pipeline.process_items` 3단계):
+
+1. **URL 단위:** `seen_items` (md5(link)) — 이미 처리한 아이템 재수집 방지.
+2. **사건 단위:** `dedup_key` — Gemini가 분석과 함께 뽑는 정규화 영어 슬러그(예 `verstappen-2026-british-gp-win`). 추가 API 비용 없이 매체·언어 달라도 같은 사건이면 같은 키.
+   - 이미 `approved`/`posted` 된 사건(최근 `DEDUP_WINDOW_DAYS`일) → **재게시 차단**, Discord까지 안 감.
+   - 아직 `pending`/`notified` 인 같은 사건 → 새 승인 대신 기존 항목에 **출처 URL만 병합**(`db.append_source`, `needs_update=1`) → 봇이 기존 Discord 메시지 embed를 자동 갱신.
+
+`db.find_active_duplicate` 가 이 분기를 결정한다.
+
+### 게시 백엔드: Graph API + 터널
+
+라즈베리파이 IP에서 instagrapi **쓰기**는 체크포인트로 막혀 있어, 피드 게시는 **Graph API**(`graph.instagram.com`, Instagram Login)를 쓴다. instagrapi는 읽기(스크래핑)에만 사용. 백엔드 선택은 `publisher_core.choose_backend()` (`POST_BACKEND=auto|graph|instagrapi`).
+
+Graph 게시는 **공개 이미지 URL**이 필요 → `nox-media`(로컬 파일서버) + `nox-tunnel`(cloudflared quick tunnel)이 카드 이미지를 잠시 공개 URL로 노출한다. quick tunnel URL은 재시작마다 바뀌므로 `tunnel_run.py` 가 새 URL을 **`.env` 의 `PUBLIC_MEDIA_BASE_URL` 에 자동 기록**한다. Graph 장기 토큰(~60일)은 `refresh_token.py`(주간 cron)가 갱신.
+
+### Gemini 분석 계약 (`processors/gemini_vision.py`)
+
+신 SDK `google-genai` 사용, 모델 `gemini-2.5-flash`. `Analysis` Pydantic 모델을 `response_schema` 로 넘겨 구조화 JSON을 강제한다. `SYSTEM_PROMPT` 하나가 6개 필드를 동시에 생성: `importance`(중요도 필터용), `card_title`(한국어 헤드라인), `scene_description`, `caption`(한국어 인스타 캡션), `imagen_prompt`(영어 이미지 프롬프트), `dedup_key`. 프롬프트에는 **현재 시즌 드라이버-팀 로스터**가 박혀 있어 이적 반영(예: 해밀턴=페라리) — 시즌 변동 시 여기를 갱신한다.
+
+## 코드 컨벤션 / 주의점
+
+- **`.env` 값은 항상 `_clean()` 으로 읽는다.** 각 진입 파일에 `v.split("#",1)[0].strip()` 형태의 `_clean`/`_env_int` 헬퍼가 있다 — `.env` 에 인라인 주석(`5  # 메모`)이 섞여도 방어하기 위함. 새 env 읽을 때 이 패턴을 따를 것.
+- **Discord 버튼은 `DynamicItem`** 이라 `custom_id` 에 queue row id를 인코딩(`nox:approve:<id>`) → 봇 재시작 후에도 이전 메시지 버튼이 동작. 버튼 로직 수정 시 이 영속성을 깨지 말 것.
+- **모든 진입 스크립트**는 `sys.path.insert(0, ROOT)` + `load_dotenv(ROOT/".env")` 로 시작 — 어디서 실행하든 루트 기준으로 import/env가 잡히게.
+- **튜닝 변수(env):** `MIN_IMPORTANCE`(4, 미만 스킵), `MAX_ITEMS_PER_RUN`(5, 실행당 신규 enqueue 상한), `DEDUP_WINDOW_DAYS`(7), `DAILY_FEED_LIMIT`(5, 일 게시 상한).
+- 비밀·런타임 파일(`.env`, `nox.db*`, `ig_session.json`, `media/`, `secret.py`)은 `.gitignore` 제외.

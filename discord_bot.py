@@ -229,6 +229,14 @@ class NoxBot(commands.Bot):
             try:
                 msg = await channel.fetch_message(int(item["discord_message_id"]))
                 embed = msg.embeds[0] if msg.embeds else _build_embed(item)
+                if item.get("status") == "rejected" and item.get("reject_reason") == "superseded":
+                    # 유사 뉴스로 자동 대체된 이전 항목 → 버튼 제거하고 마감 표시만
+                    embed.color = discord.Color.greyple()
+                    embed.set_footer(text="🔁 유사 뉴스와 병합되어 자동 거절됨")
+                    await msg.edit(embed=embed, view=None)
+                    db.clear_update(item["id"])
+                    print(f"[bot] 자동거절 반영: queue #{item['id']}")
+                    continue
                 # 출처 관련 필드만 새로 계산해 교체 (이미지/제목 등은 유지)
                 fresh = _build_embed(item)
                 embed.clear_fields()

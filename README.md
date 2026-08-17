@@ -6,6 +6,21 @@
 > 실운영 현황·의사결정·런북은 **[`SETUP_STATUS.md`](SETUP_STATUS.md)** 참고 (살아있는 유지보수 문서).
 > `IMPLEMENTATION_PROMPT.md` 는 최초 스펙(원본)으로, 실제 구현과 다른 부분이 많다(하단 "스펙 대비 변경" 참고).
 
+## 기술 스택
+
+| 영역 | 기술 |
+|---|---|
+| 언어/런타임 | Python 3.13 (표준 asyncio 기반) |
+| DB | SQLite (WAL 모드) — cron과 상시 봇이 공유하는 큐 |
+| LLM 분석 | Google Gemini API (`google-genai` SDK), `gemini-2.5-flash` — 구조화 JSON 출력(Pydantic `response_schema`) |
+| 이미지 생성 | `gemini-2.5-flash-image` (Imagen 계열) |
+| 이미지 합성 | Pillow — 카드(헤드라인+사진) 렌더링, Pretendard 폰트 |
+| 승인 UI | Discord 봇 (`discord.py`), 버튼 인터랙션(`DynamicItem`) |
+| 게시 | Instagram Graph API (`graph.instagram.com`, Instagram Login) |
+| 보조 수집 | `instagrapi` (세션쿠키 기반 읽기 전용 스크래핑) |
+| 공개 URL 노출 | 로컬 정적 파일서버 + `cloudflared` quick tunnel |
+| 스케줄링/운영 | cron (배치성 작업) + systemd 유저 서비스 (상시 프로세스) — 라즈베리파이에서 구동 |
+
 ## 핵심 플로우
 
 ```

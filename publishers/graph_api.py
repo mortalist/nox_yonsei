@@ -1,7 +1,7 @@
 """Instagram Graph API 피드 포스팅 (Instagram Login, graph.instagram.com).
 
 게시 흐름:
-1. 로컬 이미지를 '공개 URL' 로 노출 (self-host 터널 우선, 없으면 Imgur 익명 업로드)
+1. 로컬 이미지를 '공개 URL' 로 노출 (Supabase Storage 우선 → self-host 터널 → Imgur 순, 각 URL은 이미지로 열리는지 검증)
 2. POST /{ig-user-id}/media          → 컨테이너 생성 (image_url, caption)
 3. 잠시 대기
 4. POST /{ig-user-id}/media_publish  → 퍼블리시
@@ -71,9 +71,54 @@ def _public_url_via_imgur(image_path: str) -> str | None:
     return None
 
 
+def _public_url_via_supabase(image_path: str) -> str | None:
+    """Supabase Storage 공개 버킷에 업로드 (anon 키 + INSERT 전용 정책). 터널 불필요."""
+    base = _clean(os.getenv("SUPABASE_URL")).rstrip("/")
+    key = _clean(os.getenv("SUPABASE_ANON_KEY"))
+    bucket = _clean(os.getenv("SUPABASE_BUCKET")) or "nox-media"
+    if not (base and key):
+        return None
+    name = Path(image_path).name
+    ctype = "image/png" if name.lower().endswith(".png") else "image/jpeg"
+    try:
+        with open(image_path, "rb") as f:
+            resp = requests.post(
+                f"{base}/storage/v1/object/{bucket}/{name}",
+                headers={"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": ctype},
+                data=f.read(), timeout=60,
+            )
+    except (OSError, requests.RequestException) as e:
+        print(f"[graph] supabase 업로드 예외: {e}", file=sys.stderr)
+        return None
+    # 409 = 같은 이름이 이미 있음(재시도) → 기존 공개 URL 그대로 사용
+    if not resp.ok and resp.status_code != 409 and "already exists" not in resp.text:
+        print(f"[graph] supabase 업로드 실패 {resp.status_code}: {resp.text[:200]}", file=sys.stderr)
+        return None
+    return f"{base}/storage/v1/object/public/{bucket}/{name}"
+
+
+def _is_image_url(url: str) -> bool:
+    """공개 URL이 실제로 이미지로 열리는지 확인 (터널이 404/HTML을 돌려주는 경우 걸러냄)."""
+    try:
+        r = requests.get(url, timeout=15, stream=True)
+        ok = r.ok and r.headers.get("content-type", "").startswith("image/")
+        r.close()
+        if not ok:
+            print(f"[graph] 공개 URL 검증 실패 {r.status_code} {r.headers.get('content-type')}: {url}",
+                  file=sys.stderr)
+        return ok
+    except requests.RequestException as e:
+        print(f"[graph] 공개 URL 검증 예외: {e}", file=sys.stderr)
+        return False
+
+
 def get_public_url(image_path: str) -> str | None:
-    """self-host 우선, 실패 시 Imgur 폴백으로 공개 URL 반환."""
-    return _public_url_via_selfhost(image_path) or _public_url_via_imgur(image_path)
+    """Supabase → self-host 터널 → Imgur 순으로 시도. 이미지로 열리는 URL만 반환."""
+    for fn in (_public_url_via_supabase, _public_url_via_selfhost, _public_url_via_imgur):
+        url = fn(image_path)
+        if url and _is_image_url(url):
+            return url
+    return None
 
 
 # ---------- Graph API 게시 ----------

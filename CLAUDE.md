@@ -63,7 +63,7 @@ cat logs/approved-$(date +%F).md     # 오늘 승인 내역
 
 라즈베리파이 IP에서 instagrapi **쓰기**는 체크포인트로 막혀 있어, 피드 게시는 **Graph API**(`graph.instagram.com`, Instagram Login)를 쓴다. instagrapi는 읽기(스크래핑)에만 사용. 백엔드 선택은 `publisher_core.choose_backend()` (`POST_BACKEND=auto|graph|instagrapi`).
 
-Graph 게시는 **공개 이미지 URL**이 필요 → `nox-media`(로컬 파일서버) + `nox-tunnel`(cloudflared quick tunnel)이 카드 이미지를 잠시 공개 URL로 노출한다. quick tunnel URL은 재시작마다 바뀌므로 `tunnel_run.py` 가 새 URL을 **`.env` 의 `PUBLIC_MEDIA_BASE_URL` 에 자동 기록**한다. Graph 장기 토큰(~60일)은 `refresh_token.py`(주간 cron)가 갱신.
+Graph 게시는 **공개 이미지 URL**이 필요 → 우선순위 `publishers/graph_api.get_public_url`: **Supabase Storage**(`SUPABASE_URL/ANON_KEY/BUCKET`, 공개 버킷 `nox-media`, anon은 INSERT만 허용) → 터널 → Imgur, 각 URL은 `image/*` 로 열리는지 검증. (2026-11 quick tunnel이 엣지에서 404를 반환해 Supabase를 주 경로로 전환.) 아래 터널은 폴백이다. 기존 설명: `nox-media`(로컬 파일서버) + `nox-tunnel`(cloudflared quick tunnel)이 카드 이미지를 잠시 공개 URL로 노출한다. quick tunnel URL은 재시작마다 바뀌므로 `tunnel_run.py` 가 새 URL을 **`.env` 의 `PUBLIC_MEDIA_BASE_URL` 에 자동 기록**한다. Graph 장기 토큰(~60일)은 `refresh_token.py`(주간 cron)가 갱신.
 
 ### Gemini 분석 계약 (`processors/gemini_vision.py`)
 

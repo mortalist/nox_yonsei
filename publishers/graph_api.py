@@ -73,18 +73,36 @@ def _public_url_via_imgur(image_path: str) -> str | None:
 
 def _public_url_via_supabase(image_path: str) -> str | None:
     """Supabase Storage 공개 버킷에 업로드 (anon 키 + INSERT 전용 정책). 터널 불필요."""
+    return upload_to_supabase(image_path, Path(image_path).name)
+
+
+def supabase_auth_headers(key: str) -> dict:
+    """키 형식별 인증 헤더. legacy JWT(eyJ...)는 apikey+Bearer, 새 publishable/secret 키는 apikey 만
+    (새 키는 JWT 가 아니라 Bearer 로 보내면 거부될 수 있음)."""
+    if key.startswith("eyJ"):
+        return {"apikey": key, "Authorization": f"Bearer {key}"}
+    return {"apikey": key}
+
+
+def upload_to_supabase(image_path: str, object_name: str) -> str | None:
+    """image_path 를 버킷의 object_name(예: 'card_x.jpg', 'library/<uuid>.png')으로 업로드.
+
+    성공 시 공개 URL, 실패/미설정 시 None. anon 키는 INSERT 만 가능 → 덮어쓰기·삭제 불가.
+    """
     base = _clean(os.getenv("SUPABASE_URL")).rstrip("/")
     key = _clean(os.getenv("SUPABASE_ANON_KEY"))
     bucket = _clean(os.getenv("SUPABASE_BUCKET")) or "nox-media"
     if not (base and key):
         return None
-    name = Path(image_path).name
-    ctype = "image/png" if name.lower().endswith(".png") else "image/jpeg"
+    name = object_name
+    low = name.lower()
+    ctype = ("image/png" if low.endswith(".png") else
+             "image/webp" if low.endswith(".webp") else "image/jpeg")
     try:
         with open(image_path, "rb") as f:
             resp = requests.post(
                 f"{base}/storage/v1/object/{bucket}/{name}",
-                headers={"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": ctype},
+                headers={**supabase_auth_headers(key), "Content-Type": ctype},
                 data=f.read(), timeout=60,
             )
     except (OSError, requests.RequestException) as e:

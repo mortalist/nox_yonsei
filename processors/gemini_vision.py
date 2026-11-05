@@ -86,6 +86,17 @@ SYSTEM_PROMPT = """\
   - 매체명·표현·문장은 배제하고 사건의 본질만. 같은 사건이면 반드시 같은 키가 되도록 최소·일관되게.
   - 예: "verstappen-2026-british-gp-win", "hamilton-ferrari-2026-contract-signed",
         "ferrari-2026-monaco-upgrade", "fia-2027-engine-rules-change"
+
+[reference_tags] (사용자 메시지에 '[소재 라이브러리]' 목록이 있을 때만 해당)
+  - 목록의 소재 중 **이 뉴스를 그릴 때 실제로 도움이 되는 것**만 태그 문자열 그대로 담는다 (최대 3개).
+  - **목록에 없는 태그를 만들지 않는다.** 관련 없으면 빈 배열. 목록이 없으면 항상 빈 배열.
+  - 태그를 골랐다면 imagen_prompt 에서 해당 대상의 외형은 '첨부된 참조 이미지를 충실히 따른다'고
+    영어로 명시하고, 그 경우에 한해 '얼굴/헬멧' 관련 제한은 적용하지 않아도 된다.
+
+[material_hint] 모델이 정확히 그리기 어려운 신규·고유 요소(신형 머신 부품, 새 서킷, 특정 장비 등)가
+  뉴스의 핵심인데 라이브러리에 적합한 소재가 **없을 때만**, 어떤 이미지가 있으면 좋은지 한국어 한 줄로 적는다.
+  - 예: "2026 레드불 신형 사이드포드 사진", "마이애미 서킷 신규 레이아웃 지도"
+  - 일반적인 레이스/드라이버 뉴스처럼 AI 가 충분히 그릴 수 있으면 빈 문자열. reference_tags 를 골랐으면 빈 문자열.
 """
 
 
@@ -97,6 +108,8 @@ class Analysis(BaseModel):
     imagen_prompt: str
     post_type: str = "feed"
     dedup_key: str = ""      # 같은 사건이면 매체·언어 무관 동일한 정규화 영어 슬러그
+    reference_tags: list[str] = Field(default_factory=list)  # 라이브러리에서 고른 소재 태그
+    material_hint: str = ""  # 소재가 필요해 보일 때 한 줄 제안 (없으면 빈 문자열)
 
 
 def _client():
@@ -127,8 +140,12 @@ def _load_image_bytes(image_url: str | None, local_image_path: str | None):
 
 def analyze(title: str, summary: str,
             image_url: str | None = None,
-            local_image_path: str | None = None) -> Analysis:
-    """제목/요약(+이미지)을 분석해 Analysis 반환."""
+            local_image_path: str | None = None,
+            library_tags: list[dict] | None = None) -> Analysis:
+    """제목/요약(+이미지)을 분석해 Analysis 반환.
+
+    library_tags: [{"tag", "description"}] — 소재 라이브러리 목록. 있으면 AI 가 reference_tags 로 고른다.
+    """
     from google.genai import types
 
     client = _client()
@@ -138,8 +155,15 @@ def analyze(title: str, summary: str,
     if img_bytes:
         parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
 
+    lib_block = ""
+    if library_tags:
+        lines = "\n".join(
+            f"- {t['tag']}" + (f": {t['description']}" if t.get("description") else "")
+            for t in library_tags)
+        lib_block = f"[소재 라이브러리]\n{lines}\n\n"
+
     parts.append(
-        f"[제목]\n{title}\n\n[요약]\n{summary}\n\n"
+        f"[제목]\n{title}\n\n[요약]\n{summary}\n\n{lib_block}"
         "위 내용(및 이미지가 있다면 이미지)을 분석해 JSON 을 생성해줘."
     )
 
@@ -174,6 +198,8 @@ if __name__ == "__main__":
     print(f"card_title(한글) : {a.card_title}")
     print(f"dedup_key       : {a.dedup_key}")
     print(f"post_type       : {a.post_type}")
+    print(f"reference_tags  : {a.reference_tags}")
+    print(f"material_hint   : {a.material_hint!r}")
     print(f"scene_description: {a.scene_description}")
     print(f"imagen_prompt   : {a.imagen_prompt}")
     print(f"\ncaption:\n{a.caption}")

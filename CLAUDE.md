@@ -48,6 +48,17 @@ cat logs/approved-$(date +%F).md     # 오늘 승인 내역
 
 이미지 생성은 장당 ~$0.04–0.07. 그래서 **수집 시점엔 `imagen_prompt`(영어 프롬프트)만 DB에 저장**하고, 실제 생성은 승인 순간에만 한다. 이 게시 로직은 `publisher_core.produce_and_publish()` 한 곳에 있고 **두 곳에서 공유**된다: `discord_bot.py`(승인 버튼 즉시) + `run_publish.py`(배치 폴백). 승인 전 Discord 미리보기는 원본 기사 썸네일(`original_image_url`)이다. 게시 파이프라인 수정 시 `publisher_core` 만 고치면 두 경로에 반영된다.
 
+### 소재(참조 이미지) 요청 + 라이브러리
+
+Gemini 이미지 모델이 컷오프 때문에 못 그리는 신규 요소(신형 머신 부품·새 서킷 등)를 사람이 이미지로 보충하는 흐름이다.
+
+- **라이브러리**: `asset_library` 테이블 + Supabase `library/<uuid>.<ext>` + 로컬 `media/library/`. Discord `/소재 image tag [description] [queue_id]` 로 추가(태그는 영어 소문자 슬러그 권장), `/라이브러리` 목록, `/고정 asset_id` 로 정리 대상 제외. 슬래시 커맨드라 message_content 인텐트는 불필요(초대 시 `applications.commands` 스코프 필요, `DISCORD_GUILD_ID` 가 있으면 길드 한정 sync).
+- **분석 AI 가 직접 고른다**: `pipeline` 이 라이브러리 태그 목록(상위 `LIBRARY_PROMPT_MAX`=50)을 `gemini_vision.analyze(library_tags=)` 에 넘기면 `Analysis.reference_tags`(목록 안에서만, 코드에서 재검증) 와 `material_hint`(라이브러리에 없고 AI가 못 그릴 때 한 줄 제안)가 나온다. `LIBRARY_AUTOPICK=0` 으로 끔. 상태는 `post_queue.material_status`(none/suggested/requested/provided/skipped).
+- **Discord 카드**: `🖼️ 소재 필요`(모달로 메모) · `⏭️ 건너뛰기`(제안이 있을 때만) 버튼. 소재 요청/제안이 있어도 **승인은 막지 않는다**(소재 없으면 AI 단독 생성). 수동 연결(`material_asset_ids`)이 AI 선택(`reference_tags`)보다 우선.
+- **생성**: `publisher_core.collect_references` → `imagen.generate_image_ex(reference_paths=)`. 참조가 있으면 얼굴 금지 문구를 빼고 "참조를 충실히 따를 것"을 지시. **참조 포함 생성이 실패(거부·차단)하면 참조 없이 1회 재시도**하고, 결과 embed 에 반영 여부를 표시(`ref_requested`/`used_reference`). AI 고지 문구는 유지.
+- 얼굴 사진도 허용한다. 실존 인물 사진 사용에 대한 초상권 책임은 업로드하는 운영자에게 있다.
+- **정리**: `cleanup.py`(기본 dry-run, `--apply` 로 실행, cron 매일 권장). 게시 7일 지난 버킷 카드 삭제, 30일 지난 로컬 `generated_*`/`card_*` 삭제, 라이브러리는 90일 미사용 또는 200장 초과 시 **삭제 후보를 배치로 만들어 봇이 Discord 로 승인 요청**(🗑️ 승인 시 다음 실행에서 삭제 / 보류 시 미사용 기간 초기화). 버킷 삭제에는 `SUPABASE_SERVICE_KEY` 가 필요하며 `cleanup.py` 에서만 읽는다(anon 은 INSERT 전용).
+
 ### 2단 중복제거 (URL + 사건)
 
 같은 F1 사건을 여러 매체가 보도해도 알람이 하나만 뜨게 하는 핵심 로직 (`pipeline.process_items` 3단계):
@@ -67,12 +78,12 @@ Graph 게시는 **공개 이미지 URL**이 필요 → 우선순위 `publishers/
 
 ### Gemini 분석 계약 (`processors/gemini_vision.py`)
 
-신 SDK `google-genai` 사용, 모델 `gemini-2.5-flash`. `Analysis` Pydantic 모델을 `response_schema` 로 넘겨 구조화 JSON을 강제한다. `SYSTEM_PROMPT` 하나가 6개 필드를 동시에 생성: `importance`(중요도 필터용), `card_title`(한국어 헤드라인), `scene_description`, `caption`(한국어 인스타 캡션), `imagen_prompt`(영어 이미지 프롬프트), `dedup_key`. 프롬프트에는 **현재 시즌 드라이버-팀 로스터**가 박혀 있어 이적 반영(예: 해밀턴=페라리) — 시즌 변동 시 여기를 갱신한다.
+신 SDK `google-genai` 사용, 모델 `gemini-2.5-flash`. `Analysis` Pydantic 모델을 `response_schema` 로 넘겨 구조화 JSON을 강제한다. `SYSTEM_PROMPT` 하나가 8개 필드를 동시에 생성: `importance`(중요도 필터용), `card_title`(한국어 헤드라인), `scene_description`, `caption`(한국어 인스타 캡션), `imagen_prompt`(영어 이미지 프롬프트), `dedup_key`, `reference_tags`(라이브러리 소재 선택), `material_hint`(소재 제안). 프롬프트에는 **현재 시즌 드라이버-팀 로스터**가 박혀 있어 이적 반영(예: 해밀턴=페라리) — 시즌 변동 시 여기를 갱신한다.
 
 ## 코드 컨벤션 / 주의점
 
 - **`.env` 값은 항상 `_clean()` 으로 읽는다.** 각 진입 파일에 `v.split("#",1)[0].strip()` 형태의 `_clean`/`_env_int` 헬퍼가 있다 — `.env` 에 인라인 주석(`5  # 메모`)이 섞여도 방어하기 위함. 새 env 읽을 때 이 패턴을 따를 것.
 - **Discord 버튼은 `DynamicItem`** 이라 `custom_id` 에 queue row id를 인코딩(`nox:approve:<id>`) → 봇 재시작 후에도 이전 메시지 버튼이 동작. 버튼 로직 수정 시 이 영속성을 깨지 말 것.
 - **모든 진입 스크립트**는 `sys.path.insert(0, ROOT)` + `load_dotenv(ROOT/".env")` 로 시작 — 어디서 실행하든 루트 기준으로 import/env가 잡히게.
-- **튜닝 변수(env):** `MIN_IMPORTANCE`(4, 미만 스킵), `MAX_ITEMS_PER_RUN`(5, 실행당 신규 enqueue 상한), `DEDUP_WINDOW_DAYS`(7), `DAILY_FEED_LIMIT`(5, 일 게시 상한).
+- **튜닝 변수(env):** `MIN_IMPORTANCE`(4, 미만 스킵), `MAX_ITEMS_PER_RUN`(5, 실행당 신규 enqueue 상한), `DEDUP_WINDOW_DAYS`(7), `DAILY_FEED_LIMIT`(5, 일 게시 상한). 소재/정리: `LIBRARY_AUTOPICK`(1), `LIBRARY_PROMPT_MAX`(50), `CLEANUP_CARD_DAYS`(7), `CLEANUP_LOCAL_DAYS`(30), `CLEANUP_LIB_DAYS`(90), `LIBRARY_MAX`(200).
 - 비밀·런타임 파일(`.env`, `nox.db*`, `ig_session.json`, `media/`, `secret.py`)은 `.gitignore` 제외.

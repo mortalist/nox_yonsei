@@ -3,6 +3,7 @@
 각 아이템: Gemini 분석 → 중요도 필터 → 이미지 생성 → 카드 제작 → DB enqueue(pending).
 run_rss.py 와 run_instagram.py 가 공유한다.
 """
+import json
 import os
 import sys
 from pathlib import Path
@@ -31,6 +32,11 @@ def _env_int(name: str, default: int) -> int:
 
 
 MIN_IMPORTANCE = _env_int("MIN_IMPORTANCE", 4)
+# 분석 AI 가 소재 라이브러리에서 참조 이미지를 고르게 할지 (0 이면 끔)
+LIBRARY_AUTOPICK = _env_int("LIBRARY_AUTOPICK", 1)
+# 분석 프롬프트에 넘기는 라이브러리 태그 최대 개수 (저장 개수와 별개)
+LIBRARY_PROMPT_MAX = _env_int("LIBRARY_PROMPT_MAX", 50)
+LIBRARY_REF_TAGS_MAX = 3
 # 실행당 최대 신규 enqueue 건수 — 비용 급증·디스코드 알림 폭주 방지
 # (중복 병합/스킵은 카운트하지 않음 → 새 승인 요청 개수만 상한)
 MAX_ITEMS_PER_RUN = _env_int("MAX_ITEMS_PER_RUN", 5)
@@ -66,10 +72,12 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
         # 1) Gemini 분석 (이미지 URL 또는 로컬 경로)
         local_path = img_ref if (img_ref and Path(str(img_ref)).exists()) else None
         image_url = None if local_path else img_ref
+        library_tags = db.list_assets_for_prompt(LIBRARY_PROMPT_MAX) if LIBRARY_AUTOPICK else []
         try:
             analysis = gemini_vision.analyze(title, summary,
                                              image_url=image_url,
-                                             local_image_path=local_path)
+                                             local_image_path=local_path,
+                                             library_tags=library_tags)
         except Exception as e:  # noqa: BLE001
             print(f"[pipe] 분석 실패, 스킵: {title[:40]} ({e})", file=sys.stderr)
             continue
@@ -115,6 +123,17 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
             db.mark_seen(it["item_id"], it["source"])
             continue
 
+        # 3-b) 분석 AI 가 고른 참조 태그는 실제 라이브러리에 있는 것만 인정 (환각 방지)
+        known = {t["tag"].lower(): t["tag"] for t in library_tags}
+        ref_tags = []
+        for t in analysis.reference_tags or []:
+            canon = known.get((t or "").strip().lower())
+            if canon and canon not in ref_tags:
+                ref_tags.append(canon)
+        ref_tags = ref_tags[:LIBRARY_REF_TAGS_MAX]
+        # 소재를 이미 골랐으면 제안은 불필요
+        hint = "" if ref_tags else (analysis.material_hint or "").strip()
+
         # 4) 신규 enqueue — 이미지 생성은 승인 후로 미룸(비용 절감).
         #    imagen_prompt 를 저장해 두었다가 승인 시 생성한다.
         #    title 은 한국어 헤드라인(card_title) → 디스코드 알림도 한글.
@@ -130,6 +149,9 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
             "importance": analysis.importance,
             "post_type": analysis.post_type or "feed",
             "dedup_key": dedup_key,
+            "reference_tags": json.dumps(ref_tags, ensure_ascii=False) if ref_tags else None,
+            "material_hint": hint or None,
+            "material_status": "suggested" if hint else "none",
         })
         for s in superseded_sources:
             db.append_source(row_id, s.get("source", ""), s.get("url", ""))

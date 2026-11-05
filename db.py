@@ -76,6 +76,31 @@ def init_db():
             );
 
             CREATE INDEX IF NOT EXISTS idx_queue_status ON post_queue(status);
+
+            -- 소재 라이브러리: 사람이 Discord(/소재)로 올린 참조 이미지
+            CREATE TABLE IF NOT EXISTS asset_library (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tag TEXT NOT NULL,
+                description TEXT,
+                filename TEXT UNIQUE NOT NULL,
+                public_url TEXT,
+                local_path TEXT,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                use_count INTEGER DEFAULT 0,
+                pinned INTEGER DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_asset_tag ON asset_library(tag);
+
+            -- 라이브러리 삭제 후보 묶음 (cleanup.py 가 작성 → 봇이 Discord 로 승인 요청)
+            -- status: open(미전송) → sent → approved(삭제 대기) → done / held(보류)
+            CREATE TABLE IF NOT EXISTS library_cleanup (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                asset_ids TEXT NOT NULL,
+                status TEXT DEFAULT 'open',
+                discord_message_id TEXT,
+                created_at TEXT NOT NULL
+            );
         """)
         # 마이그레이션: 기존 DB 에 누락된 컬럼 추가
         cols = {r[1] for r in conn.execute("PRAGMA table_info(post_queue)")}
@@ -86,6 +111,12 @@ def init_db():
             "discord_message_id": "TEXT",
             "needs_update": "INTEGER DEFAULT 0",
             "reject_reason": "TEXT",
+            # 소재 요청/라이브러리
+            "material_note": "TEXT",          # 사용자가 🖼️ 버튼으로 남긴 요청 메모
+            "material_asset_ids": "TEXT",     # 수동 연결된 asset_library id (콤마 구분)
+            "reference_tags": "TEXT",         # 분석 AI 가 고른 라이브러리 태그 (JSON 배열)
+            "material_hint": "TEXT",          # 분석 AI 의 소재 제안 한 줄
+            "material_status": "TEXT DEFAULT 'none'",  # none/suggested/requested/provided/skipped
         }.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE post_queue ADD COLUMN {col} {ddl}")
@@ -116,14 +147,16 @@ def enqueue(item: dict) -> int:
             (item_id, source, source_url, title, summary, original_image_url,
              generated_image_path, card_image_path, imagen_prompt, caption,
              importance, post_type, status, notified, approve_token, dedup_key,
-             created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+             reference_tags, material_hint, material_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
         """, (
             item["item_id"], item["source"], item.get("source_url"),
             item.get("title"), item.get("summary"), item.get("original_image_url"),
             item.get("generated_image_path"), item.get("card_image_path"),
             item.get("imagen_prompt"), item.get("caption"), item.get("importance", 5),
             item.get("post_type", "feed"), token, item.get("dedup_key"),
+            item.get("reference_tags"), item.get("material_hint"),
+            item.get("material_status", "none"),
             datetime.now().isoformat()
         ))
         return cur.lastrowid
@@ -352,6 +385,195 @@ def mark_posted(queue_id: int, instagram_post_id: str, post_type: str, backend: 
             INSERT INTO posted (queue_id, instagram_post_id, backend, posted_at, post_type)
             VALUES (?, ?, ?, ?, ?)
         """, (queue_id, instagram_post_id, backend, datetime.now().isoformat(), post_type))
+
+
+# ---------- 소재 요청 / 라이브러리 ----------
+
+def set_material_status(queue_id: int, status: str, note: str | None = None):
+    """소재 상태 갱신(+요청 메모). 봇이 메시지 갱신하도록 needs_update=1 은 호출 측에서 결정."""
+    with get_conn() as conn:
+        if note is not None:
+            conn.execute("UPDATE post_queue SET material_status = ?, material_note = ? WHERE id = ?",
+                         (status, note, queue_id))
+        else:
+            conn.execute("UPDATE post_queue SET material_status = ? WHERE id = ?",
+                         (status, queue_id))
+
+
+def add_asset(tag: str, filename: str, local_path: str, public_url: str | None,
+              description: str = "") -> int:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            INSERT INTO asset_library (tag, description, filename, public_url, local_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (tag, description, filename, public_url, local_path, datetime.now().isoformat()))
+        return cur.lastrowid
+
+
+def list_assets() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM asset_library ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_assets_by_ids(ids: list[int]) -> list[dict]:
+    if not ids:
+        return []
+    with get_conn() as conn:
+        q = ",".join("?" * len(ids))
+        rows = conn.execute(f"SELECT * FROM asset_library WHERE id IN ({q})", ids).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_assets_by_tags(tags: list[str]) -> list[dict]:
+    """태그(대소문자 무시)가 일치하는 소재들. 고정(pinned)·최근 사용 순."""
+    tags = [t.strip().lower() for t in tags if t and t.strip()]
+    if not tags:
+        return []
+    with get_conn() as conn:
+        q = ",".join("?" * len(tags))
+        rows = conn.execute(f"""
+            SELECT * FROM asset_library WHERE lower(tag) IN ({q})
+            ORDER BY pinned DESC, COALESCE(last_used_at, created_at) DESC
+        """, tags).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_assets_for_prompt(limit: int = 50) -> list[dict]:
+    """분석 AI 프롬프트에 넣을 태그 목록 [{tag, description}] — 태그별 1건.
+
+    고정(pinned)·사용횟수·최근 사용 순으로 상위 limit 개만 (저장 개수와 분리).
+    """
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT tag,
+                   MAX(COALESCE(description, '')) AS description,
+                   MAX(pinned) AS pinned,
+                   SUM(use_count) AS uses,
+                   MAX(COALESCE(last_used_at, created_at)) AS recent
+            FROM asset_library
+            GROUP BY lower(tag)
+            ORDER BY pinned DESC, uses DESC, recent DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+        return [{"tag": r["tag"], "description": r["description"]} for r in rows]
+
+
+def attach_asset(queue_id: int, asset_id: int):
+    """큐 항목에 소재를 수동 연결 → material_status='provided', 봇이 메시지를 갱신하도록 표시."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT material_asset_ids FROM post_queue WHERE id = ?",
+                           (queue_id,)).fetchone()
+        ids = [x for x in (row["material_asset_ids"] or "").split(",") if x] if row else []
+        if str(asset_id) not in ids:
+            ids.append(str(asset_id))
+        conn.execute("""
+            UPDATE post_queue
+            SET material_asset_ids = ?, material_status = 'provided', needs_update = 1
+            WHERE id = ?
+        """, (",".join(ids), queue_id))
+
+
+def touch_assets(ids: list[int]):
+    """참조로 실제 사용됨 → last_used_at / use_count 갱신."""
+    if not ids:
+        return
+    now = datetime.now().isoformat()
+    with get_conn() as conn:
+        q = ",".join("?" * len(ids))
+        conn.execute(f"""
+            UPDATE asset_library SET last_used_at = ?, use_count = use_count + 1
+            WHERE id IN ({q})
+        """, [now, *ids])
+
+
+def toggle_pin(asset_id: int) -> int | None:
+    """고정 토글. 새 pinned 값(0/1) 반환, 없으면 None."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT pinned FROM asset_library WHERE id = ?", (asset_id,)).fetchone()
+        if row is None:
+            return None
+        new = 0 if row["pinned"] else 1
+        conn.execute("UPDATE asset_library SET pinned = ? WHERE id = ?", (new, asset_id))
+        return new
+
+
+def delete_assets(ids: list[int]):
+    """asset_library 행 삭제 (버킷/로컬 파일 삭제 성공 후에만 호출)."""
+    if not ids:
+        return
+    with get_conn() as conn:
+        q = ",".join("?" * len(ids))
+        conn.execute(f"DELETE FROM asset_library WHERE id IN ({q})", ids)
+
+
+def open_item_asset_refs() -> tuple[set[int], set[str]]:
+    """아직 게시 전(pending/notified/approved)인 큐 항목이 참조 중인 (asset id 집합, 태그 집합)."""
+    ids: set[int] = set()
+    tags: set[str] = set()
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT material_asset_ids, reference_tags FROM post_queue
+            WHERE status IN ('pending', 'notified', 'approved')
+        """).fetchall()
+    for r in rows:
+        for x in (r["material_asset_ids"] or "").split(","):
+            if x.strip().isdigit():
+                ids.add(int(x))
+        if r["reference_tags"]:
+            try:
+                tags.update(t.lower() for t in json.loads(r["reference_tags"]))
+            except (json.JSONDecodeError, TypeError):
+                pass
+    return ids, tags
+
+
+# ---------- 라이브러리 정리 배치 ----------
+
+def create_cleanup_batch(asset_ids: list[int]) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO library_cleanup (asset_ids, status, created_at) VALUES (?, 'open', ?)",
+            (json.dumps(asset_ids), datetime.now().isoformat()))
+        return cur.lastrowid
+
+
+def has_open_cleanup_batch() -> bool:
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM library_cleanup WHERE status IN ('open', 'sent')").fetchone() is not None
+
+
+def get_cleanup_batches(status: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM library_cleanup WHERE status = ? ORDER BY id",
+                            (status,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_cleanup_batch(batch_id: int) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM library_cleanup WHERE id = ?", (batch_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def set_cleanup_status(batch_id: int, status: str, message_id: str | int | None = None):
+    with get_conn() as conn:
+        if message_id is not None:
+            conn.execute("UPDATE library_cleanup SET status = ?, discord_message_id = ? WHERE id = ?",
+                         (status, str(message_id), batch_id))
+        else:
+            conn.execute("UPDATE library_cleanup SET status = ? WHERE id = ?", (status, batch_id))
+
+
+def hold_assets(ids: list[int]):
+    """보류: last_used_at 을 지금으로 → 미사용 기간 시계를 리셋해 당분간 후보에서 제외."""
+    if not ids:
+        return
+    with get_conn() as conn:
+        q = ",".join("?" * len(ids))
+        conn.execute(f"UPDATE asset_library SET last_used_at = ? WHERE id IN ({q})",
+                     [datetime.now().isoformat(), *ids])
 
 
 def get_today_posted_count(post_type: str = "feed") -> int:

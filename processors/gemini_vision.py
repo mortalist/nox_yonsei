@@ -184,6 +184,59 @@ def analyze(title: str, summary: str,
     return result
 
 
+ASSET_PROMPT = """\
+너는 F1 동아리 인스타그램 봇의 '소재 라이브러리' 관리자다.
+운영자가 올린 참조 이미지를 보고, 나중에 다른 AI 가 뉴스에 맞는 소재를 고를 수 있도록
+태그와 설명을 만든다.
+
+[tag] 이미지의 핵심 대상을 식별하는 영어 소문자 하이픈 슬러그 (2~6단어).
+  - 형식: (팀/드라이버/서킷) + (연도, 보이면) + (대상). 예: "redbull-2026-sidepod",
+    "ferrari-sf26-front-wing", "miami-circuit-2026-layout", "hamilton-ferrari-helmet"
+  - [기존 태그] 중 **정확히 같은 대상**이 있으면 그 태그를 그대로 재사용한다. 비슷할 뿐이면 새로 만든다.
+[description] 한국어 1~2문장. 이미지에 실제로 보이는 것만: 대상, 팀/컬러, 형태·특징, 촬영 각도.
+  이미지 생성 AI 가 참고할 수 있게 외형을 구체적으로. 보이지 않는 사실은 지어내지 않는다.
+  운영자 메모가 있으면 대상 식별(이름·연도 등)에 우선 반영한다.
+"""
+
+
+class AssetInfo(BaseModel):
+    tag: str
+    description: str
+
+
+def describe_asset(image_bytes: bytes, mime: str, note: str = "", context: str = "",
+                   existing_tags: list[str] | None = None) -> AssetInfo:
+    """소재 이미지를 보고 라이브러리용 태그·설명 생성.
+
+    note: 운영자 메모, context: 연결할 뉴스 제목/소재 요청 내용, existing_tags: 재사용 후보.
+    """
+    from google.genai import types
+
+    text = ""
+    if note:
+        text += f"[운영자 메모]\n{note}\n\n"
+    if context:
+        text += f"[연결될 뉴스/요청]\n{context}\n\n"
+    if existing_tags:
+        text += "[기존 태그]\n" + "\n".join(f"- {t}" for t in existing_tags) + "\n\n"
+    text += "위 이미지의 tag 와 description 을 JSON 으로 생성해줘."
+
+    resp = _client().models.generate_content(
+        model=TEXT_MODEL,
+        contents=[types.Part.from_bytes(data=image_bytes, mime_type=mime), text],
+        config=types.GenerateContentConfig(
+            system_instruction=ASSET_PROMPT,
+            response_mime_type="application/json",
+            response_schema=AssetInfo,
+            temperature=0.3,
+        ),
+    )
+    result = resp.parsed
+    if result is None:
+        result = AssetInfo.model_validate_json(resp.text)
+    return result
+
+
 if __name__ == "__main__":
     sample_title = "Verstappen wins dramatic Monaco Grand Prix after late safety car"
     sample_summary = (

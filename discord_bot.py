@@ -28,6 +28,7 @@ load_dotenv(ROOT / ".env")
 
 import db  # noqa: E402
 import newslog  # noqa: E402
+from processors import gemini_vision  # noqa: E402
 from publishers import graph_api  # noqa: E402
 
 LIBRARY_DIR = ROOT / "media" / "library"
@@ -176,23 +177,66 @@ def _apply_fresh_fields(embed: discord.Embed, item: dict):
         embed.add_field(name=f.name, value=f.value, inline=f.inline)
 
 
-class MaterialModal(discord.ui.Modal, title="소재 요청"):
-    note = discord.ui.TextInput(
-        label="어떤 소재(이미지)가 필요한가요?", style=discord.TextStyle.paragraph,
-        placeholder="예: 2026 레드불 신형 사이드포드 사진", max_length=300, required=False)
+# 업로드 안내 메시지의 마지막 줄. 답장이 어느 카드용인지 이 문구로 찾는다
+# (DB 에 상태를 두지 않아 봇이 재시작해도 이전 안내 메시지에 답장하면 동작).
+_UPLOAD_MARK = "소재 업로드 · queue #{}"
+_UPLOAD_RE = re.compile(r"소재 업로드 · queue #(\d+)")
+_CARD_FOOTER_RE = re.compile(r"queue #(\d+)")
+MAX_REPLY_IMAGES = 3
 
-    def __init__(self, row_id: int, default: str = ""):
-        super().__init__()
-        self.row_id = row_id
-        self.note.default = default[:300] or None
 
-    async def on_submit(self, interaction: discord.Interaction):
-        note = str(self.note.value or "").strip()
-        db.set_material_status(self.row_id, "requested", note)
-        item = db.get_by_id(self.row_id)
-        embed = interaction.message.embeds[0] if interaction.message.embeds else _build_embed(item)
+def _slug(text: str) -> str:
+    return re.sub(r"[^\w]+", "-", (text or "").strip().lower()).strip("-")
+
+
+async def _store_asset(data: bytes, mime: str, tag: str, description: str,
+                       queue_id: int | None) -> tuple[int, str | None]:
+    """이미지를 로컬·Supabase 에 저장하고 라이브러리에 등록, queue_id 가 있으면 카드에 연결."""
+    name = f"{uuid.uuid4().hex}{_EXT_BY_MIME[mime]}"
+    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    local = LIBRARY_DIR / name
+    local.write_bytes(data)
+    public_url = await asyncio.to_thread(graph_api.upload_to_supabase, str(local), f"library/{name}")
+    asset_id = db.add_asset(tag, f"library/{name}", str(local), public_url, description)
+    if queue_id:
+        db.attach_asset(queue_id, asset_id)
+    return asset_id, public_url
+
+
+async def _ai_describe(data: bytes, mime: str, note: str, item: dict | None) -> tuple[str, str]:
+    """Gemini 가 이미지를 보고 (tag, description) 생성. 실패하면 메모 기반 폴백."""
+    context = ""
+    if item:
+        context = (item.get("title") or "")
+        req = item.get("material_note") or item.get("material_hint")
+        if req:
+            context += f"\n소재 요청: {req}"
+    existing = [t["tag"] for t in db.list_assets_for_prompt(100)]
+    try:
+        info = await asyncio.to_thread(gemini_vision.describe_asset, data, mime,
+                                       note, context, existing)
+        tag, desc = _slug(info.tag), (info.description or "").strip()
+    except Exception as e:  # noqa: BLE001
+        print(f"[bot] 소재 AI 설명 실패, 메모로 대체: {e}", file=sys.stderr)
+        tag, desc = "", ""
+    if not tag:
+        tag = _slug(note)[:60] or (f"material-q{item['id']}" if item else "material")
+    return tag, desc or note
+
+
+async def _refresh_card(channel, item_id: int):
+    """소재가 연결된 승인 카드 embed 를 즉시 갱신 (실패해도 폴링이 needs_update 로 다시 시도)."""
+    item = db.get_by_id(item_id)
+    if not item or not item.get("discord_message_id"):
+        return
+    try:
+        msg = await channel.fetch_message(int(item["discord_message_id"]))
+        embed = msg.embeds[0] if msg.embeds else _build_embed(item)
         _apply_fresh_fields(embed, item)
-        await interaction.response.edit_message(embed=embed, view=ApprovalView(self.row_id))
+        await msg.edit(embed=embed, view=ApprovalView(item_id))
+        db.clear_update(item_id)
+    except (discord.DiscordException, ValueError) as e:
+        print(f"[bot] 카드 갱신 실패 queue #{item_id}: {e}", file=sys.stderr)
 
 
 class NeedMaterialButton(
@@ -217,8 +261,19 @@ class NeedMaterialButton(
         if not item or item["status"] in ("approved", "rejected", "posted"):
             await interaction.response.send_message("이미 처리된 항목입니다.", ephemeral=True)
             return
-        await interaction.response.send_modal(
-            MaterialModal(self.row_id, default=item.get("material_note") or item.get("material_hint") or ""))
+        req = item.get("material_note") or item.get("material_hint") or ""
+        if item.get("material_status") != "provided":
+            db.set_material_status(self.row_id, "requested", req)
+            item = db.get_by_id(self.row_id)
+        embed = interaction.message.embeds[0] if interaction.message.embeds else _build_embed(item)
+        _apply_fresh_fields(embed, item)
+        await interaction.response.edit_message(embed=embed, view=ApprovalView(self.row_id))
+        hint = f"\n> 필요한 소재: {req[:200]}" if req else ""
+        await interaction.message.reply(
+            f"📎 {interaction.user.mention} 이 메시지에 **답장**으로 소재 사진을 올려주세요 "
+            f"(최대 {MAX_REPLY_IMAGES}장, png/jpg/webp). 사진과 함께 쓴 글은 메모로 AI 설명에 반영됩니다."
+            f"{hint}\n-# {_UPLOAD_MARK.format(self.row_id)}",
+            mention_author=False)
 
 
 class SkipMaterialButton(
@@ -369,10 +424,10 @@ def _build_embed(item: dict) -> discord.Embed:
 
 @app_commands.command(name="소재", description="참조 이미지를 라이브러리에 저장하고, 큐 항목에 연결합니다")
 @app_commands.describe(image="올릴 이미지 (png/jpg/webp, 8MB 이하)",
-                       tag="소재 태그 (영어 소문자 권장, 예: redbull-rb22-sidepod)",
-                       description="AI 가 고를 때 참고할 한 줄 설명",
+                       tag="소재 태그 (비우면 AI 가 이미지를 보고 생성)",
+                       description="AI 가 고를 때 참고할 한 줄 설명 (비우면 AI 가 생성)",
                        queue_id="연결할 승인 카드의 queue # (0 이면 라이브러리에만 저장)")
-async def cmd_material(interaction: discord.Interaction, image: discord.Attachment, tag: str,
+async def cmd_material(interaction: discord.Interaction, image: discord.Attachment, tag: str = "",
                        description: str = "", queue_id: int = 0):
     if not _is_approver(interaction.user):
         await interaction.response.send_message("권한이 없습니다.", ephemeral=True)
@@ -384,10 +439,7 @@ async def cmd_material(interaction: discord.Interaction, image: discord.Attachme
     if image.size > MAX_UPLOAD_BYTES:
         await interaction.response.send_message("8MB 이하 이미지만 가능합니다.", ephemeral=True)
         return
-    tag = re.sub(r"[^\w]+", "-", tag.strip().lower()).strip("-")
-    if not tag:
-        await interaction.response.send_message("태그가 비어 있습니다.", ephemeral=True)
-        return
+    tag = _slug(tag)
     item = None
     if queue_id:
         item = db.get_by_id(queue_id)
@@ -398,18 +450,22 @@ async def cmd_material(interaction: discord.Interaction, image: discord.Attachme
     await interaction.response.defer(ephemeral=True, thinking=True)
 
     data = await image.read()
-    name = f"{uuid.uuid4().hex}{_EXT_BY_MIME[mime]}"
-    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
-    local = LIBRARY_DIR / name
-    local.write_bytes(data)
-    public_url = await asyncio.to_thread(graph_api.upload_to_supabase, str(local), f"library/{name}")
-    asset_id = db.add_asset(tag, f"library/{name}", str(local), public_url, description)
+    description = description.strip()
+    if not tag or not description:
+        ai_tag, ai_desc = await _ai_describe(data, mime, description or tag, item)
+        tag = tag or ai_tag
+        description = description or ai_desc
+    asset_id, public_url = await _store_asset(data, mime, tag, description,
+                                              queue_id if item else None)
     msg = f"✅ 소재 #{asset_id} `{tag}` 저장"
+    if description:
+        msg += f"\n> {description[:300]}"
     if not public_url:
-        msg += " (⚠️ Supabase 업로드 실패 — 로컬에만 저장됨)"
+        msg += "\n(⚠️ Supabase 업로드 실패 — 로컬에만 저장됨)"
     if item:
-        db.attach_asset(queue_id, asset_id)
         msg += f"\nqueue #{queue_id} 에 연결했습니다. 승인 시 참조 이미지로 사용됩니다."
+        if interaction.channel is not None:
+            await _refresh_card(interaction.channel, queue_id)
     await interaction.followup.send(msg, ephemeral=True)
 
 
@@ -444,10 +500,13 @@ async def cmd_pin(interaction: discord.Interaction, asset_id: int):
 
 
 class NoxBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, message_content: bool = True):
         intents = discord.Intents.default()
         if _APPROVER_ROLE_ID:
             intents.members = True  # 역할 확인 시에만 필요
+        # 답장 메시지의 첨부 사진을 읽으려면 필요 (개발자 포털에서 Message Content Intent 를 켜야 함)
+        intents.message_content = message_content
+        self.has_message_content = message_content
         super().__init__(command_prefix="!nox ", intents=intents)
 
     async def setup_hook(self):
@@ -471,6 +530,64 @@ class NoxBot(commands.Bot):
 
     async def on_ready(self):
         print(f"[bot] 로그인: {self.user} (channel_id={CHANNEL_ID})")
+
+    async def on_message(self, message: discord.Message):
+        """'소재 필요' 안내 메시지(또는 승인 카드)에 답장으로 올린 사진 → AI 설명 → 라이브러리 저장·카드 연결."""
+        if message.author.bot or message.reference is None or message.channel.id != CHANNEL_ID:
+            return
+        ref = message.reference.resolved
+        if not isinstance(ref, discord.Message):
+            try:
+                ref = await message.channel.fetch_message(message.reference.message_id)
+            except discord.DiscordException:
+                return
+        if ref.author.id != self.user.id:
+            return
+        m = _UPLOAD_RE.search(ref.content or "")
+        if not m and ref.embeds and ref.embeds[0].footer and ref.embeds[0].footer.text:
+            m = _CARD_FOOTER_RE.search(ref.embeds[0].footer.text)
+        if not m:
+            return
+        qid = int(m.group(1))
+
+        if not _is_approver(message.author):
+            await message.reply("권한이 없습니다.", mention_author=False)
+            return
+        item = db.get_by_id(qid)
+        if not item or item["status"] in ("approved", "rejected", "posted"):
+            await message.reply(f"queue #{qid} 은(는) 이미 처리된 항목이라 소재를 연결할 수 없습니다.",
+                                mention_author=False)
+            return
+        images = [a for a in message.attachments
+                  if (a.content_type or "").split(";")[0] in _EXT_BY_MIME][:MAX_REPLY_IMAGES]
+        if not images:
+            if not message.attachments:
+                tip = "" if self.has_message_content else \
+                    " (봇이 첨부를 못 보는 상태 — 개발자 포털에서 Message Content Intent 를 켜주세요)"
+                await message.reply(f"사진이 첨부되지 않았습니다{tip}.", mention_author=False)
+            else:
+                await message.reply("png/jpg/webp 이미지만 올릴 수 있습니다.", mention_author=False)
+            return
+
+        note = (message.content or "").strip()
+        lines = []
+        async with message.channel.typing():
+            for att in images:
+                if att.size > MAX_UPLOAD_BYTES:
+                    lines.append(f"⚠️ `{att.filename}` — 8MB 초과로 건너뜀")
+                    continue
+                mime = (att.content_type or "").split(";")[0]
+                data = await att.read()
+                tag, desc = await _ai_describe(data, mime, note, item)
+                asset_id, public_url = await _store_asset(data, mime, tag, desc, qid)
+                line = f"✅ 소재 #{asset_id} `{tag}`" + (f" — {desc[:200]}" if desc else "")
+                if not public_url:
+                    line += " (⚠️ Supabase 업로드 실패, 로컬에만 저장)"
+                lines.append(line)
+                print(f"[bot] 소재 #{asset_id} `{tag}` 저장 → queue #{qid} 연결")
+        await _refresh_card(message.channel, qid)
+        lines.append(f"queue #{qid} 에 연결했습니다. 승인 시 참조 이미지로 사용됩니다.")
+        await message.reply("\n".join(lines)[:1900], mention_author=False)
 
     @tasks.loop(minutes=POLL_MINUTES)
     async def poll_pending(self):
@@ -556,7 +673,13 @@ def main():
         print("DISCORD_CHANNEL_ID 이 .env 에 없습니다.", file=sys.stderr)
         sys.exit(1)
     db.init_db()
-    NoxBot().run(TOKEN)
+    try:
+        NoxBot().run(TOKEN)
+    except discord.PrivilegedIntentsRequired:
+        # 포털에서 인텐트를 아직 안 켰으면 봇을 죽이지 말고 답장 업로드만 빼고 구동
+        print("[bot] ⚠️ Message Content Intent 가 꺼져 있어 답장 사진 업로드가 동작하지 않습니다. "
+              "Discord 개발자 포털 → Bot → Privileged Gateway Intents 에서 켜주세요.", file=sys.stderr)
+        NoxBot(message_content=False).run(TOKEN)
 
 
 if __name__ == "__main__":

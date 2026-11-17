@@ -246,7 +246,7 @@ class NeedMaterialButton(
     def __init__(self, row_id: int):
         self.row_id = row_id
         super().__init__(discord.ui.Button(
-            label="🖼️ 소재 필요", style=discord.ButtonStyle.secondary,
+            label="🖼️ 이미지 첨부", style=discord.ButtonStyle.secondary,
             custom_id=f"nox:material:{row_id}"))
 
     @classmethod
@@ -532,7 +532,7 @@ class NoxBot(commands.Bot):
         print(f"[bot] 로그인: {self.user} (channel_id={CHANNEL_ID})")
 
     async def on_message(self, message: discord.Message):
-        """'소재 필요' 안내 메시지(또는 승인 카드)에 답장으로 올린 사진 → AI 설명 → 라이브러리 저장·카드 연결."""
+        """'이미지 첨부' 안내 메시지(또는 승인 카드)에 답장으로 올린 사진 → AI 설명 → 라이브러리 저장·카드 연결."""
         if message.author.bot or message.reference is None or message.channel.id != CHANNEL_ID:
             return
         ref = message.reference.resolved

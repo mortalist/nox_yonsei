@@ -112,12 +112,20 @@ class Analysis(BaseModel):
     material_hint: str = ""  # 소재가 필요해 보일 때 한 줄 제안 (없으면 빈 문자열)
 
 
+_CLIENT = None
+
+
 def _client():
-    from google import genai
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY 가 .env 에 없습니다.")
-    return genai.Client(api_key=api_key)
+    # 모듈 전역에 보관: 임시 Client 가 요청 중 GC 되면 httpx 클라이언트가 닫혀
+    # "Cannot send a request, as the client has been closed" 가 난다.
+    global _CLIENT
+    if _CLIENT is None:
+        from google import genai
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY 가 .env 에 없습니다.")
+        _CLIENT = genai.Client(api_key=api_key)
+    return _CLIENT
 
 
 def _load_image_bytes(image_url: str | None, local_image_path: str | None):

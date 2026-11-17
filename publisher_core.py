@@ -98,6 +98,8 @@ def produce_and_publish(item: dict) -> dict:
         ref_requested = bool(ref_paths)
         gen_path, used_reference = imagen.generate_image_ex(
             item.get("imagen_prompt") or item.get("title") or "", reference_paths=ref_paths)
+        print(f"[core] queue #{qid}: 참조 {len(ref_paths)}장 전달, 반영={used_reference}, "
+              f"소재={[a['tag'] for a in assets]}", file=sys.stderr)
         if used_reference:
             db.touch_assets([a["id"] for a in assets])
         elif ref_requested:

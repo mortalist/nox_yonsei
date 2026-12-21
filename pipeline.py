@@ -142,7 +142,7 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
             h = "#" + (h or "").strip().lstrip("#").replace(" ", "")
             if len(h) > 1 and h not in hashtags:
                 hashtags.append(h)
-        people = roster.valid_keys(analysis.people)
+        people = roster.valid_keys(analysis.people, text=f"{title}\n{summary}")
 
         # 4) 신규 enqueue — 이미지 생성은 승인 후로 미룸(비용 절감).
         #    imagen_prompt 를 저장해 두었다가 승인 시 생성한다.

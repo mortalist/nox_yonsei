@@ -63,12 +63,33 @@ def prompt_block() -> str:
     return "\n".join(lines)
 
 
-def valid_keys(keys: list[str] | None, limit: int = 5) -> list[str]:
-    """AI 가 고른 key 중 로스터에 실제로 있는 것만 (순서 유지, 중복 제거)."""
+def _fold(text: str) -> str:
+    """소문자 + 악센트 제거 (Pérez→perez, Hülkenberg→hulkenberg)."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in t if not unicodedata.combining(c)).lower()
+
+
+def mentioned(key: str, text: str) -> bool:
+    """드라이버가 기사 텍스트에 실제로 등장하는지: 영문 성(key) 또는 한글 이름/성."""
+    d = DRIVERS.get(key)
+    if not d:
+        return True  # 팀은 기사 맥락으로 판단 → 그대로 인정
+    folded = _fold(text)
+    ko = d["ko"].split()
+    return key in folded or d["ko"] in text or (len(ko) > 1 and ko[-1] in text)
+
+
+def valid_keys(keys: list[str] | None, limit: int = 5, text: str | None = None) -> list[str]:
+    """AI 가 고른 key 중 로스터에 실제로 있는 것만 (순서 유지, 중복 제거).
+
+    text(기사 제목+요약)를 주면, 거기에 이름이 안 나오는 드라이버는 제외
+    (팀 뉴스에 소속 드라이버를 자동으로 붙이는 AI 습관 방지).
+    """
     out: list[str] = []
     for k in keys or []:
         k = (k or "").strip().lower()
-        if k in ALL and k not in out:
+        if k in ALL and k not in out and (text is None or mentioned(k, text)):
             out.append(k)
     return out[:limit]
 

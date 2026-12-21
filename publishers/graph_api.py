@@ -8,9 +8,15 @@
 
 Graph 이미지 제약: JPEG, ≤8MB, 종횡비 4:5~1.91:1 (1080x1080 OK).
 
+캐러셀(post_carousel): 이미지마다 자식 컨테이너(is_carousel_item, 표지에만 user_tags) →
+  부모 컨테이너(media_type=CAROUSEL, children, caption) → status FINISHED 대기 → media_publish.
+
 단독 실행(테스트):
     python3 publishers/graph_api.py <이미지경로> "<캡션>"
+    python3 publishers/graph_api.py --dry-run <표지> <슬라이드2> [<슬라이드3>] [--tag 핸들 ...]
+        → 캐러셀 컨테이너까지만 만들고 게시하지 않음 (API·user_tags 검증용)
 """
+import json
 import base64
 import os
 import sys
@@ -188,6 +194,120 @@ def post_feed(image_path: str, caption: str) -> str | None:
     return r2.json().get("id")
 
 
+def _creds() -> tuple[str, str] | None:
+    token = _clean(os.getenv("INSTAGRAM_GRAPH_TOKEN"))
+    ig_user_id = _clean(os.getenv("INSTAGRAM_BUSINESS_ACCOUNT_ID"))
+    if not (token and ig_user_id):
+        print("[graph] INSTAGRAM_GRAPH_TOKEN / BUSINESS_ACCOUNT_ID 누락", file=sys.stderr)
+        return None
+    return token, ig_user_id
+
+
+def _create_container(ig_user_id: str, token: str, data: dict, label: str) -> str | None:
+    try:
+        r = requests.post(f"{GRAPH_HOST}/{ig_user_id}/media",
+                          data={**data, "access_token": token}, timeout=60)
+    except requests.RequestException as e:
+        print(f"[graph] {label} 컨테이너 요청 예외: {e}", file=sys.stderr)
+        return None
+    if not r.ok:
+        print(f"[graph] {label} 컨테이너 생성 실패 {r.status_code}: {r.text[:300]}", file=sys.stderr)
+        return None
+    return r.json().get("id")
+
+
+def _wait_finished(container_id: str, token: str, timeout_s: int = 60) -> bool:
+    """컨테이너 status_code 가 FINISHED 가 될 때까지 폴링. ERROR/EXPIRED 면 False."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            r = requests.get(f"{GRAPH_HOST}/{container_id}",
+                             params={"fields": "status_code,status", "access_token": token},
+                             timeout=20)
+            if r.ok:
+                st = r.json().get("status_code")
+                if st == "FINISHED":
+                    return True
+                if st in ("ERROR", "EXPIRED"):
+                    print(f"[graph] 컨테이너 {container_id} 상태 {st}: {r.json().get('status')}",
+                          file=sys.stderr)
+                    return False
+        except requests.RequestException:
+            pass
+        time.sleep(3)
+    print(f"[graph] 컨테이너 {container_id} 처리 대기 시간 초과", file=sys.stderr)
+    return False
+
+
+def _tag_positions(handles: list[str]) -> list[dict]:
+    """사진 태그 좌표 — 표지 하단 제목 영역 위쪽에 가로로 고르게 분산 (0~1 비율)."""
+    n = len(handles)
+    return [{"username": h, "x": round((i + 1) / (n + 1), 3), "y": 0.62}
+            for i, h in enumerate(handles)]
+
+
+def post_carousel(image_paths: list[str], caption: str, user_tags: list[str] | None = None,
+                  dry_run: bool = False) -> str | None:
+    """캐러셀(2~10장) 게시. 표지(첫 장)에 user_tags(IG 핸들) 사진 태그.
+
+    user_tags 때문에 표지 컨테이너가 실패하면 태그 없이 1회 재시도.
+    성공 시 media id, 실패 시 None. dry_run 이면 부모 컨테이너 id 를 반환하고 게시하지 않음.
+    """
+    creds = _creds()
+    if not creds:
+        return None
+    token, ig_user_id = creds
+    paths = image_paths[:10]
+    if len(paths) < 2:
+        print("[graph] 캐러셀은 2장 이상 필요", file=sys.stderr)
+        return None
+    tags = [h.lstrip("@") for h in (user_tags or []) if h][:20]
+
+    children: list[str] = []
+    for i, path in enumerate(paths):
+        url = get_public_url(path)
+        if not url:
+            print(f"[graph] 캐러셀 {i + 1}장 공개 URL 확보 실패: {path}", file=sys.stderr)
+            return None
+        data = {"image_url": url, "is_carousel_item": "true"}
+        cid = None
+        if i == 0 and tags:
+            cid = _create_container(ig_user_id, token,
+                                    {**data, "user_tags": json.dumps(_tag_positions(tags))},
+                                    "캐러셀 표지(태그)")
+            if not cid:
+                print("[graph] 사진 태그 포함 실패 → 태그 없이 재시도", file=sys.stderr)
+        if not cid:
+            cid = _create_container(ig_user_id, token, data, f"캐러셀 {i + 1}장")
+        if not cid:
+            return None
+        children.append(cid)
+
+    for cid in children:
+        if not _wait_finished(cid, token):
+            return None
+
+    parent = _create_container(ig_user_id, token,
+                               {"media_type": "CAROUSEL", "children": ",".join(children),
+                                "caption": caption}, "캐러셀 부모")
+    if not parent or not _wait_finished(parent, token):
+        return None
+    if dry_run:
+        print(f"[graph] dry-run: 부모 컨테이너 {parent} 준비 완료 (게시 안 함)", file=sys.stderr)
+        return parent
+
+    try:
+        r = requests.post(f"{GRAPH_HOST}/{ig_user_id}/media_publish",
+                          data={"creation_id": parent, "access_token": token}, timeout=60)
+    except requests.RequestException as e:
+        print(f"[graph] 캐러셀 퍼블리시 예외: {e}", file=sys.stderr)
+        return None
+    if not r.ok:
+        print(f"[graph] 캐러셀 퍼블리시 실패 {r.status_code}: {r.text[:300]}", file=sys.stderr)
+        return None
+    return r.json().get("id")
+
+
 def get_permalink(media_id: str) -> str | None:
     """게시된 미디어의 permalink 조회 (실패 시 None)."""
     token = _clean(os.getenv("INSTAGRAM_GRAPH_TOKEN"))
@@ -204,6 +324,13 @@ def get_permalink(media_id: str) -> str | None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--dry-run":
+        args = sys.argv[2:]
+        tags = args[args.index("--tag") + 1:] if "--tag" in args else []
+        imgs = args[:args.index("--tag")] if "--tag" in args else args
+        cid = post_carousel(imgs, "매연 캐러셀 dry-run #F1 #매연", tags, dry_run=True)
+        print(f"dry-run {'성공 container=' + cid if cid else '실패'}")
+        sys.exit(0 if cid else 1)
     if len(sys.argv) < 2:
         print('사용법: python3 publishers/graph_api.py <이미지경로> "<캡션>"')
         sys.exit(1)

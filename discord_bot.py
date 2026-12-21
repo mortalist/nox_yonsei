@@ -28,6 +28,7 @@ load_dotenv(ROOT / ".env")
 
 import db  # noqa: E402
 import newslog  # noqa: E402
+import roster  # noqa: E402
 from processors import gemini_vision  # noqa: E402
 from publishers import graph_api  # noqa: E402
 
@@ -381,9 +382,22 @@ class LibCleanupView(discord.ui.View):
         self.add_item(LibKeepButton(batch_id))
 
 
+def _json_list(v) -> list:
+    try:
+        out = json.loads(v) if v else []
+        return out if isinstance(out, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
 def _build_embed(item: dict) -> discord.Embed:
-    caption = item.get("caption") or ""
-    preview = caption[:180] + ("…" if len(caption) > 180 else "")
+    slides = [t for t in _json_list(item.get("slides_json")) if isinstance(t, str) and t.strip()]
+    if slides:
+        # 신규 형식: 기사 내용은 캐러셀 본문 슬라이드 → 설명엔 첫 슬라이드 미리보기
+        preview = slides[0][:300] + ("…" if len(slides[0]) > 300 else "")
+    else:
+        caption = item.get("caption") or ""
+        preview = caption[:180] + ("…" if len(caption) > 180 else "")
     embed = discord.Embed(
         title="🏎️ [매연 봇] 포스팅 승인 요청",
         description=preview or (item.get("title") or ""),
@@ -396,6 +410,22 @@ def _build_embed(item: dict) -> discord.Embed:
     embed.add_field(name="중요도", value=f"{item.get('importance', '?')}/10", inline=True)
     embed.add_field(name=f"출처 매체({len(sources) or 1})", value=feed_names[:250], inline=True)
     embed.add_field(name="유형", value=item.get("post_type", "feed"), inline=True)
+    if slides:
+        embed.add_field(name="🖼️ 구성", value=f"캐러셀 {1 + len(slides)}장 (표지 + 본문 {len(slides)})",
+                        inline=False)
+        for i, t in enumerate(slides[1:], 3):
+            embed.add_field(name=f"📄 본문 {i}장", value=t[:1000], inline=False)
+        people = _json_list(item.get("people_json"))
+        if people:
+            handles = roster.handles(people)
+            names = ", ".join(roster.ALL[k]["ko"] for k in people if k in roster.ALL)
+            embed.add_field(name="🏷️ 인물·팀 태그",
+                            value=(names + ("\n" + " ".join(f"@{h}" for h in handles) if handles
+                                            else "\n(확인된 IG 핸들 없음 → 태그 생략)"))[:1000],
+                            inline=False)
+        tags = _json_list(item.get("hashtags_json"))
+        if tags:
+            embed.add_field(name="# 해시태그", value=" ".join(tags)[:1000], inline=False)
     if sources:
         # 여러 매체가 같은 사건을 보도한 경우 모든 원문 링크를 나열
         links = "\n".join(f"• {s['url']}" for s in sources)

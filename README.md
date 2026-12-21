@@ -14,7 +14,7 @@
 | DB | SQLite (WAL 모드) — cron과 상시 봇이 공유하는 큐 |
 | LLM 분석 | Google Gemini API (`google-genai` SDK), `gemini-2.5-flash` — 구조화 JSON 출력(Pydantic `response_schema`) |
 | 이미지 생성 | `gemini-2.5-flash-image` (Imagen 계열) |
-| 이미지 합성 | Pillow — 카드(헤드라인+사진) 렌더링, Pretendard 폰트 |
+| 이미지 합성 | Pillow — 표지 카드(헤드라인+사진) + 본문 슬라이드(블러 배경) 렌더링, Pretendard 폰트 |
 | 승인 UI | Discord 봇 (`discord.py`), 버튼 인터랙션(`DynamicItem`) |
 | 게시 | Instagram Graph API (`graph.instagram.com`, Instagram Login) |
 | 보조 수집 | `instagrapi` (세션쿠키 기반 읽기 전용 스크래핑) |
@@ -26,7 +26,7 @@
 ```
 F1 뉴스(RSS 17개) [+ 선택: 공식 IG 계정 스크래핑]
         ↓  Gemini 분석 (gemini-2.5-flash)
-        │    → 중요도 점수 · 한국어 헤드라인(card_title) · 한국어 캡션
+        │    → 중요도 점수 · 한국어 헤드라인(card_title) · 본문 슬라이드(slides) · 해시태그 · 관련 인물/팀(people)
         │    → 이미지 생성 프롬프트(imagen_prompt) · 사건 식별 키(dedup_key)
         ↓  중요도 4 미만 자동 스킵
         ↓  내용 중복제거 (dedup_key 기준)
@@ -35,7 +35,8 @@ F1 뉴스(RSS 17개) [+ 선택: 공식 IG 계정 스크래핑]
         │    · 신규 → DB(pending) 적재  ※ 이 시점엔 이미지 생성 안 함(비용 절감)
         ↓  Discord 봇 승인 카드 (원본 썸네일 미리보기 + 출처 링크 N개 + ✅승인/❌거절)
         ↓  ✅ 승인 클릭 순간에만:
-        │    이미지 생성(gemini-2.5-flash-image, 사실적 시네마틱) → Pillow 카드 → Graph API 게시
+        │    이미지 생성(gemini-2.5-flash-image, 사실적 시네마틱) → Pillow 표지 + 본문 슬라이드 1~2장
+        │    → Graph API 캐러셀 게시 (캡션 = 해시태그 + @멘션 + AI 고지, 표지에 사진 태그)
         ↓  게시 완료 → 카드에 permalink 표시   (실패 시 approved 유지 → 배치가 재시도)
 ```
 
@@ -80,7 +81,8 @@ nox-bot/
 ├── db.py                      # SQLite 큐 (seen_items / post_queue / posted) + 중복제거·병합 헬퍼
 ├── newslog.py                 # 읽기용 일별 로그 (collected / approved)
 ├── pipeline.py                # 수집 아이템 공통 처리 (분석→중복제거→enqueue)
-├── publisher_core.py          # 승인 1건 → 이미지 생성→카드→게시→mark_posted
+├── publisher_core.py          # 승인 1건 → 이미지 생성→표지+본문 슬라이드→캐러셀 게시→mark_posted
+├── roster.py                  # 2026 드라이버·팀 로스터 + 공식 IG 핸들 (프롬프트·멘션·태그 단일 출처)
 ├── ig_client.py               # instagrapi 세션 클라이언트 (읽기용, 세션쿠키 로그인)
 ├── tunnel_run.py              # cloudflared quick tunnel 실행 + URL을 .env 에 반영
 ├── fonts/                     # Pretendard (OFL, 카드 헤드라인/로고) + NanumGothic(대체용)
@@ -88,9 +90,9 @@ nox-bot/
 │   ├── rss.py                 # F1 뉴스 RSS 17개 파싱                  ✅
 │   └── instagram.py           # instagrapi 계정 스크래핑 (선택)         ✅
 ├── processors/
-│   ├── gemini_vision.py       # Gemini 분석 → 중요도·캡션·프롬프트·dedup_key  ✅
+│   ├── gemini_vision.py       # Gemini 분석 → 중요도·슬라이드·해시태그·인물·프롬프트·dedup_key  ✅
 │   ├── imagen.py              # 이미지 생성 (사실적 시네마틱)           ✅
-│   └── card_maker.py          # Pillow 카드 제작 (1080², 한국어 헤드라인)  ✅
+│   └── card_maker.py          # Pillow 표지 카드 + 본문 슬라이드 (1080², 한국어)  ✅
 ├── publishers/
 │   ├── graph_api.py           # Instagram Graph API 게시 + permalink 조회  ✅
 │   └── ig_story.py            # instagrapi 스토리 (Pi에서 쓰기 차단, 보류)  🟡

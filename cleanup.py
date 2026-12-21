@@ -1,7 +1,7 @@
 """저장소 정리 (cron 권장: 매일 1회). 기본은 dry-run, 실제 삭제는 --apply.
 
 1) 게시용 카드(Supabase 버킷 루트): 게시(posted) 후 CLEANUP_CARD_DAYS(7)일 지난 것 삭제
-2) 로컬 media/: generated_*/card_* 중 CLEANUP_LOCAL_DAYS(30)일 지났고, 게시 전 항목이 참조하지 않는 것 삭제
+2) 로컬 media/: generated_*/card_*/slide_* 중 CLEANUP_LOCAL_DAYS(30)일 지났고, 게시 전 항목이 참조하지 않는 것 삭제
 3) 소재 라이브러리:
    - 승인(approved)된 삭제 배치(Discord 에서 🗑️ 삭제 승인) 실행: 버킷 → 로컬 → DB 순
    - 새 삭제 후보 선정(고정 아님 + CLEANUP_LIB_DAYS(90)일 미사용, 또는 LIBRARY_MAX(200)장 초과 시
@@ -78,6 +78,16 @@ def delete_from_bucket(names: list[str]) -> bool:
     return True
 
 
+def _json_paths(v) -> list[str]:
+    """slide_image_paths(JSON 배열) → 경로 목록."""
+    import json
+    try:
+        out = json.loads(v) if v else []
+        return [x for x in out if isinstance(x, str)] if isinstance(out, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
 # ---------- 1) 게시용 카드 (버킷 루트) ----------
 
 def step_cards(apply: bool):
@@ -86,11 +96,12 @@ def step_cards(apply: bool):
     older = (now - timedelta(days=CARD_LOOKBACK_DAYS)).isoformat()
     with db.get_conn() as conn:
         rows = conn.execute("""
-            SELECT DISTINCT q.card_image_path FROM post_queue q
+            SELECT DISTINCT q.card_image_path, q.slide_image_paths FROM post_queue q
             JOIN posted p ON p.queue_id = q.id
             WHERE p.posted_at < ? AND p.posted_at >= ? AND q.card_image_path IS NOT NULL
         """, (newer, older)).fetchall()
-    names = sorted({Path(r["card_image_path"]).name for r in rows})
+    names = sorted({Path(r["card_image_path"]).name for r in rows}
+                   | {Path(x).name for r in rows for x in _json_paths(r["slide_image_paths"])})
     print(f"[1] 게시용 카드: 버킷 삭제 대상 {len(names)}건 (게시 후 {CARD_DAYS}일 경과)")
     if apply and names:
         ok = delete_from_bucket(names)
@@ -102,17 +113,17 @@ def step_cards(apply: bool):
 def step_local(apply: bool):
     with db.get_conn() as conn:
         rows = conn.execute("""
-            SELECT card_image_path, generated_image_path FROM post_queue
+            SELECT card_image_path, generated_image_path, slide_image_paths FROM post_queue
             WHERE status IN ('pending', 'notified', 'approved')
         """).fetchall()
     keep = set()
     for r in rows:
-        for p in (r["card_image_path"], r["generated_image_path"]):
+        for p in (r["card_image_path"], r["generated_image_path"], *_json_paths(r["slide_image_paths"])):
             if p:
                 keep.add(Path(p).resolve())
     cutoff = (datetime.now() - timedelta(days=LOCAL_DAYS)).timestamp()
     targets = []
-    for pat in ("generated_*", "card_*"):
+    for pat in ("generated_*", "card_*", "slide_*"):
         for f in MEDIA_DIR.glob(pat):    # media/library/ 하위는 건드리지 않음 (glob 은 비재귀)
             if f.is_file() and f.stat().st_mtime < cutoff and f.resolve() not in keep:
                 targets.append(f)

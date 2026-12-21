@@ -78,7 +78,15 @@ Graph 게시는 **공개 이미지 URL**이 필요 → 우선순위 `publishers/
 
 ### Gemini 분석 계약 (`processors/gemini_vision.py`)
 
-신 SDK `google-genai` 사용, 모델 `gemini-2.5-flash`. `Analysis` Pydantic 모델을 `response_schema` 로 넘겨 구조화 JSON을 강제한다. `SYSTEM_PROMPT` 하나가 8개 필드를 동시에 생성: `importance`(중요도 필터용), `card_title`(한국어 헤드라인), `scene_description`, `caption`(한국어 인스타 캡션), `imagen_prompt`(영어 이미지 프롬프트), `dedup_key`, `reference_tags`(라이브러리 소재 선택), `material_hint`(소재 제안). 프롬프트에는 **현재 시즌 드라이버-팀 로스터**가 박혀 있어 이적 반영(예: 해밀턴=페라리) — 시즌 변동 시 여기를 갱신한다.
+신 SDK `google-genai` 사용, 모델 `gemini-2.5-flash`. `Analysis` Pydantic 모델을 `response_schema` 로 넘겨 구조화 JSON을 강제한다. `SYSTEM_PROMPT` 하나가 필드를 동시에 생성: `importance`(중요도 필터용), `card_title`(한국어 헤드라인), `scene_description`, `slides`(캐러셀 본문 슬라이드 1~2장, 기사 내용), `hashtags`, `people`(관련 드라이버/팀 roster key), `imagen_prompt`(영어 이미지 프롬프트), `dedup_key`, `reference_tags`(라이브러리 소재 선택), `material_hint`(소재 제안). `caption` 은 하위호환용으로만 남아 있고 이제 비어 있다. 로스터는 **`roster.py`** 가 단일 출처 — `prompt_block()` 으로 프롬프트에 주입되므로 시즌 변동(이적 등) 시 `roster.py` 만 갱신한다.
+
+### 캐러셀 게시 + 캡션 (2026-12-21~)
+
+- 기사 내용은 캡션이 아니라 **이미지로**: 1장 = 표지(`card_maker.make_card`), 2~3장 = 본문(`card_maker.make_body_slide`, 표지 생성 이미지를 블러·암전해 재사용 → 추가 생성 비용 0). 본문이 길면 폰트 44→40→36 축소 후 말줄임.
+- 캡션 = `publisher_core.build_caption`: 해시태그 줄 + 관련 인물·팀 `@멘션` 줄 + AI 고지. 표지에는 같은 계정을 Graph `user_tags` 로 사진 태그.
+- **IG 핸들은 `roster.py` 에 확인된 것만** (`ig=None` 이면 멘션·태그 생략). AI 는 roster key 만 고르고 `roster.valid_keys` 로 재검증 → 핸들 환각 불가.
+- `graph_api.post_carousel`: 자식 컨테이너(`is_carousel_item`) → 부모(`CAROUSEL`) → `status_code=FINISHED` 대기 → publish. 사진 태그로 표지 컨테이너가 실패하면 태그 없이 재시도, 캐러셀 전체가 실패하면 표지 단독 게시로 폴백(첫 슬라이드 텍스트를 캡션 앞에). `python publishers/graph_api.py --dry-run 표지 s2 [s3] --tag 핸들` 로 게시 없이 검증.
+- `slides_json` 없는 구 큐 항목은 기존처럼 단일 카드 + 기존 캡션. DB 컬럼: `slides_json`/`hashtags_json`/`people_json`/`slide_image_paths`.
 
 ## 코드 컨벤션 / 주의점
 

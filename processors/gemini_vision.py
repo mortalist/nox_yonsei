@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import roster  # noqa: E402
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
@@ -29,17 +31,7 @@ SYSTEM_PROMPT = """\
   **반드시 아래 표의 소속 팀/컬러**로 처리한다. (예: 루이스 해밀턴은 페라리 소속 → 빨강.
   과거 소속팀 컬러를 쓰지 말 것.) 뉴스 본문이 과거 사건(이전 소속팀 시절)을 다루는
   경우에만 그 시점 팀을 따른다.
-  - 맥라렌 (McLaren, 파파야 오렌지): 랜도 노리스(1), 오스카 피아스트리(81)
-  - 메르세데스 (Mercedes, 실버/청록): 조지 러셀(63), 키미 안토넬리(12)
-  - 레드불 레이싱 (Red Bull, 네이비/레드): 막스 베르스타펜(3), 아이작 하자르(6)
-  - 페라리 (Ferrari, 빨강): 샤를 르클레르(16), 루이스 해밀턴(44)
-  - 윌리엄스 (Williams, 파랑): 알렉스 알본(23), 카를로스 사인츠(55)
-  - 레이싱 불스 (Racing Bulls, 네이비/화이트): 리암 로슨(30), 아비드 린드블라드(41)
-  - 애스턴 마틴 (Aston Martin, 다크 그린): 페르난도 알론소(14), 랜스 스트롤(18)
-  - 하스 (Haas, 화이트/레드/블랙): 에스테반 오콘(31), 올리버 베어맨(87)
-  - 아우디 (Audi, 그린/블랙): 니코 휠켄베르크(27), 가브리엘 보르톨레토(5)
-  - 알핀 (Alpine, 블루/핑크): 피에르 가슬리(10), 프랑코 콜라핀토(43)
-  - 캐딜락 (Cadillac): 세르히오 페레스(11), 발테리 보타스(77)
+{ROSTER}
 
 [중요도 importance] 1~10 정수
 - 9-10: 레이스 결과, 우승, 챔피언십 결정
@@ -57,20 +49,22 @@ SYSTEM_PROMPT = """\
   뉴스의 실제 상황(어떤 팀/차량, 어느 서킷, 무슨 동작·순간, 날씨, 분위기)을 구체적으로.
   예: "Aston Martin Formula 1 car in dark green livery cornering hard at Hungaroring, sunny afternoon, tension"
 
-[caption] 한국어 인스타그램 캡션. **정보 전달이 우선, 팬 감성은 절제한다.**
-  - 먼저 핵심 사실을 구체적으로 전달: 누가·무엇을·언제/어디서·결과나 수치·핵심 발언 요지.
-    **본문(요약)에 실제로 있는 사실만 사용**하고, 없는 내용·추측·수치는 지어내지 않는다.
-  - 티저(예: "~라고 예상했네요")를 되풀이하지 말고, 본문의 구체적 맥락(배경·이유·다음 일정 등)을 담는다.
-  - 톤: 동아리 공식 계정답게 **차분하고 정돈된 존댓말**. 친근하되 과한 구어체·감탄사·수사의문문("~겠죠?")은 피한다.
-  - 이모지는 0~2개로 절제. 응원·감정 표현은 마지막 1문장 이내로.
-  - 분량 200~300자 (사실을 충분히 담되 장황하지 않게).
-  - **가독성을 위해 문단을 나눈다.** 다음 구조로, 각 블록 사이를 **빈 줄(\\n\\n)**로 띄운다:
-      1) 리드: 핵심을 담은 한 문장 (단독 줄)
-      2) 본문: 1~2개 문단 (배경·이유·수치·발언·다음 일정 등)
-      3) 해시태그 줄
-    한 문단은 2~3문장 이내로 짧게. (예시 형식)
-      "페레즈가 캐딜락 합류 후 자신감을 되찾았다고 밝혔습니다.\\n\\n2024년 레드불에서 …8위에 그친 뒤, 새 팀에서 …돌아왔다고 전했습니다. …레이스 페이스가 견고하다고 평가했습니다.\\n\\n#F1 #포뮬러원 #매연 #페레즈 #캐딜락"
-  - 해시태그 4~6개 (#F1 #포뮬러원 #매연 + 관련 팀/드라이버/그랑프리 태그).
+[slides] 캐러셀 2~3번째 장에 들어갈 **기사 본문 슬라이드** (한국어 문자열 배열, 1~2개).
+  - 기사 내용은 캡션이 아니라 이 슬라이드로 전달한다. **정보 전달이 우선, 팬 감성은 절제한다.**
+  - 1번 슬라이드: 리드(핵심을 담은 한 문장) + 핵심 사실(누가·무엇을·언제/어디서·결과나 수치).
+    2번 슬라이드(내용이 충분할 때만): 배경·이유·핵심 발언 요지·다음 일정.
+    짧은 뉴스면 1개만 만든다. 억지로 늘리지 않는다.
+  - **본문(요약)에 실제로 있는 사실만 사용**하고, 없는 내용·추측·수치는 지어내지 않는다.
+  - 슬라이드 1개당 한국어 120~170자, 2~3개 짧은 문단으로 나누고 문단 사이는 빈 줄(\\n\\n).
+  - 톤: 동아리 공식 계정답게 **차분하고 정돈된 존댓말**. 이모지·해시태그·감탄사·수사의문문은 넣지 않는다.
+
+[hashtags] 해시태그 5~8개 (# 포함 문자열 배열). #F1 #포뮬러원 #매연 + 관련 팀/드라이버/그랑프리 태그.
+
+[people] 이 뉴스의 **핵심 인물·팀**의 로스터 key (위 로스터 표의 key=… 값만, 최대 5개).
+  - 뉴스에 실제로 등장하고 주인공이거나 직접 관련된 드라이버/팀만. 단순 언급·순위표 나열은 제외.
+  - 드라이버를 넣었으면 그 소속 팀 key 도 함께 넣는다. 로스터에 없는 인물(감독·FIA 등)은 넣지 않는다.
+
+[caption] 빈 문자열 "" 로 둔다 (캡션은 코드가 hashtags/people 로 조립한다).
 
 [imagen_prompt] 뉴스 내용을 **시각적으로 정확히** 담는 영어 이미지 생성 프롬프트.
   - scene_description 의 실제 상황(팀 대표 컬러의 차량, 서킷·피트·포디움 등 장소, 동작·순간, 날씨, 분위기)을 **구체적이고 사실적으로** 묘사한다.
@@ -97,19 +91,22 @@ SYSTEM_PROMPT = """\
   뉴스의 핵심인데 라이브러리에 적합한 소재가 **없을 때만**, 어떤 이미지가 있으면 좋은지 한국어 한 줄로 적는다.
   - 예: "2026 레드불 신형 사이드포드 사진", "마이애미 서킷 신규 레이아웃 지도"
   - 일반적인 레이스/드라이버 뉴스처럼 AI 가 충분히 그릴 수 있으면 빈 문자열. reference_tags 를 골랐으면 빈 문자열.
-"""
+""".replace("{ROSTER}", roster.prompt_block())
 
 
 class Analysis(BaseModel):
     importance: int = Field(ge=1, le=10)
     card_title: str          # 카드에 얹을 짧은 한국어 헤드라인
     scene_description: str
-    caption: str
+    caption: str = ""        # (구) 캡션 — 이제 코드가 hashtags/people 로 조립, 하위호환용
     imagen_prompt: str
     post_type: str = "feed"
     dedup_key: str = ""      # 같은 사건이면 매체·언어 무관 동일한 정규화 영어 슬러그
     reference_tags: list[str] = Field(default_factory=list)  # 라이브러리에서 고른 소재 태그
     material_hint: str = ""  # 소재가 필요해 보일 때 한 줄 제안 (없으면 빈 문자열)
+    slides: list[str] = Field(default_factory=list)    # 캐러셀 본문 슬라이드 텍스트 (1~2개)
+    hashtags: list[str] = Field(default_factory=list)  # 해시태그 5~8개
+    people: list[str] = Field(default_factory=list)    # 관련 드라이버/팀 roster key
 
 
 _CLIENT = None
@@ -263,4 +260,7 @@ if __name__ == "__main__":
     print(f"material_hint   : {a.material_hint!r}")
     print(f"scene_description: {a.scene_description}")
     print(f"imagen_prompt   : {a.imagen_prompt}")
-    print(f"\ncaption:\n{a.caption}")
+    print(f"people          : {a.people} → valid {roster.valid_keys(a.people)} → @{roster.handles(a.people)}")
+    print(f"hashtags        : {a.hashtags}")
+    for i, sl in enumerate(a.slides, 1):
+        print(f"\n[slide {i}] ({len(sl)}자)\n{sl}")

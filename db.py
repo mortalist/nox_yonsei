@@ -117,6 +117,11 @@ def init_db():
             "reference_tags": "TEXT",         # 분석 AI 가 고른 라이브러리 태그 (JSON 배열)
             "material_hint": "TEXT",          # 분석 AI 의 소재 제안 한 줄
             "material_status": "TEXT DEFAULT 'none'",  # none/suggested/requested/provided/skipped
+            # 캐러셀 본문 슬라이드 + 해시태그·인물 태그 캡션 (2026-12-21~)
+            "slides_json": "TEXT",            # 본문 슬라이드 텍스트 (JSON 배열)
+            "hashtags_json": "TEXT",          # 해시태그 (JSON 배열)
+            "people_json": "TEXT",            # 관련 드라이버/팀 roster key (JSON 배열)
+            "slide_image_paths": "TEXT",      # 렌더된 본문 슬라이드 이미지 경로 (JSON 배열)
         }.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE post_queue ADD COLUMN {col} {ddl}")
@@ -147,8 +152,9 @@ def enqueue(item: dict) -> int:
             (item_id, source, source_url, title, summary, original_image_url,
              generated_image_path, card_image_path, imagen_prompt, caption,
              importance, post_type, status, notified, approve_token, dedup_key,
-             reference_tags, material_hint, material_status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
+             reference_tags, material_hint, material_status,
+             slides_json, hashtags_json, people_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             item["item_id"], item["source"], item.get("source_url"),
             item.get("title"), item.get("summary"), item.get("original_image_url"),
@@ -157,17 +163,22 @@ def enqueue(item: dict) -> int:
             item.get("post_type", "feed"), token, item.get("dedup_key"),
             item.get("reference_tags"), item.get("material_hint"),
             item.get("material_status", "none"),
+            item.get("slides_json"), item.get("hashtags_json"), item.get("people_json"),
             datetime.now().isoformat()
         ))
         return cur.lastrowid
 
 
-def record_media(queue_id: int, generated_image_path: str | None, card_image_path: str | None):
-    """승인 후 생성한 이미지/카드 경로를 기록."""
+def record_media(queue_id: int, generated_image_path: str | None, card_image_path: str | None,
+                 slide_image_paths: list[str] | None = None):
+    """승인 후 생성한 이미지/카드(+본문 슬라이드) 경로를 기록."""
+    import json
+    slides = json.dumps(slide_image_paths, ensure_ascii=False) if slide_image_paths else None
     with get_conn() as conn:
         conn.execute(
-            "UPDATE post_queue SET generated_image_path = ?, card_image_path = ? WHERE id = ?",
-            (generated_image_path, card_image_path, queue_id)
+            "UPDATE post_queue SET generated_image_path = ?, card_image_path = ?, "
+            "slide_image_paths = ? WHERE id = ?",
+            (generated_image_path, card_image_path, slides, queue_id)
         )
 
 

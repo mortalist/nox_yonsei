@@ -1,7 +1,8 @@
 """승인된 항목 1건을 실제 게시물로 만들어 올리는 공통 로직.
 
 승인 시점에만 호출됨 (비용 절감 — 승인 안 된 건 이미지 생성 안 함):
-  imagen 프롬프트로 이미지 생성 → Pillow 카드 → Instagram 게시 → mark_posted.
+  imagen 프롬프트로 이미지 생성 → Pillow 표지 + 본문 슬라이드 → Instagram 캐러셀 게시 → mark_posted.
+  캡션은 해시태그 + 관련 인물·팀 @멘션 + AI 고지 (기사 내용은 슬라이드로).
 
 discord_bot.py(버튼 승인 즉시 게시)와 run_publish.py(배치 폴백)가 공유한다.
 """
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 import db  # noqa: E402
+import roster  # noqa: E402
 from processors import imagen, card_maker  # noqa: E402
 from publishers import graph_api  # noqa: E402
 
@@ -25,6 +27,22 @@ AI_DISCLAIMER = "해당 이미지는 ai로 자동생성 되었습니다."
 
 def _clean(v: str | None) -> str:
     return v.split("#", 1)[0].strip() if v else ""
+
+
+def _json_list(v) -> list:
+    import json
+    try:
+        out = json.loads(v) if v else []
+        return out if isinstance(out, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def build_caption(hashtags: list[str], people: list[str]) -> str:
+    """새 캡션: 해시태그 줄 + 관련 인물·팀 @멘션 줄 + AI 고지. (IG 한도: 해시태그 30, 멘션 20)"""
+    tags = " ".join(hashtags[:30])
+    mentions = " ".join(f"@{h}" for h in roster.handles(people)[:20])
+    return "\n\n".join(x for x in (tags, mentions, AI_DISCLAIMER) if x)
 
 
 def has_graph_creds() -> bool:
@@ -105,23 +123,42 @@ def produce_and_publish(item: dict) -> dict:
         elif ref_requested:
             print(f"[core] queue #{qid}: 참조 이미지 반영 실패(거부/차단) → 참조 없이 생성", file=sys.stderr)
 
-    # 2) 카드 제작 (한국어 제목 오버레이)
-    card_path = card_maker.make_card(gen_path, item.get("title") or "", item.get("caption"))
-    db.record_media(qid, gen_path, card_path)
+    # 2) 카드 제작: 표지(한국어 제목 오버레이) + 본문 슬라이드(표지 이미지 블러 배경)
+    title = item.get("title") or ""
+    card_path = card_maker.make_card(gen_path, title, item.get("caption"))
+    slides = [t for t in _json_list(item.get("slides_json")) if isinstance(t, str) and t.strip()]
+    total = 1 + len(slides)
+    slide_paths = [card_maker.make_body_slide(gen_path, t, title, i + 2, total)
+                   for i, t in enumerate(slides)]
+    db.record_media(qid, gen_path, card_path, slide_paths)
 
-    # 3) 게시 (해시태그 뒤에 AI 고지 문구를 항상 덧붙임)
-    caption = item.get("caption") or item.get("title") or ""
-    if AI_DISCLAIMER not in caption:
-        caption = f"{caption}\n\n{AI_DISCLAIMER}".strip()
+    # 3) 캡션: 슬라이드가 있는 신규 항목은 해시태그 + @멘션 + AI 고지,
+    #    슬라이드 없는 구 항목은 기존 캡션 + AI 고지 (하위호환)
+    people = _json_list(item.get("people_json"))
+    if slides:
+        caption = build_caption(_json_list(item.get("hashtags_json")), people)
+    else:
+        caption = item.get("caption") or title
+        if AI_DISCLAIMER not in caption:
+            caption = f"{caption}\n\n{AI_DISCLAIMER}".strip()
     backend = choose_backend()
     media_id = None
-    if backend == "graph":
+    if backend == "graph" and slide_paths:
+        media_id = graph_api.post_carousel([card_path, *slide_paths], caption,
+                                           user_tags=roster.handles(people))
+        if not media_id:
+            # 캐러셀 실패 → 표지 1장 단독 게시로 폴백 (본문이 빠지므로 첫 슬라이드 텍스트를 캡션 앞에)
+            print(f"[core] queue #{qid}: 캐러셀 실패 → 표지 단독 게시로 폴백", file=sys.stderr)
+            media_id = graph_api.post_feed(card_path, f"{slides[0]}\n\n{caption}")
+    elif backend == "graph":
         media_id = graph_api.post_feed(card_path, caption)
     else:
         try:
             from ig_client import get_instagram_client
             cl = get_instagram_client()
-            media = cl.photo_upload(Path(card_path), caption)
+            # instagrapi 는 쓰기 차단 상태라 단일 카드만 유지 (슬라이드 본문은 캡션 앞에)
+            cap = f"{slides[0]}\n\n{caption}" if slides else caption
+            media = cl.photo_upload(Path(card_path), cap)
             media_id = str(media.pk)
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "media_id": None, "permalink": None,

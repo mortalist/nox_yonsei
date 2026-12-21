@@ -16,6 +16,7 @@ load_dotenv(ROOT / ".env")
 
 import db  # noqa: E402
 import newslog  # noqa: E402
+import roster  # noqa: E402
 from processors import gemini_vision  # noqa: E402
 
 
@@ -134,6 +135,15 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
         # 소재를 이미 골랐으면 제안은 불필요
         hint = "" if ref_tags else (analysis.material_hint or "").strip()
 
+        # 3-c) 본문 슬라이드·해시태그·인물 태그 정리 (인물은 로스터 key 만 인정 — 핸들 환각 방지)
+        slides = [s.strip() for s in (analysis.slides or []) if s and s.strip()][:2]
+        hashtags = []
+        for h in analysis.hashtags or []:
+            h = "#" + (h or "").strip().lstrip("#").replace(" ", "")
+            if len(h) > 1 and h not in hashtags:
+                hashtags.append(h)
+        people = roster.valid_keys(analysis.people)
+
         # 4) 신규 enqueue — 이미지 생성은 승인 후로 미룸(비용 절감).
         #    imagen_prompt 를 저장해 두었다가 승인 시 생성한다.
         #    title 은 한국어 헤드라인(card_title) → 디스코드 알림도 한글.
@@ -152,6 +162,9 @@ def process_items(items: list[dict], limit: int | None = None) -> int:
             "reference_tags": json.dumps(ref_tags, ensure_ascii=False) if ref_tags else None,
             "material_hint": hint or None,
             "material_status": "suggested" if hint else "none",
+            "slides_json": json.dumps(slides, ensure_ascii=False) if slides else None,
+            "hashtags_json": json.dumps(hashtags[:30], ensure_ascii=False) if hashtags else None,
+            "people_json": json.dumps(people, ensure_ascii=False) if people else None,
         })
         for s in superseded_sources:
             db.append_source(row_id, s.get("source", ""), s.get("url", ""))

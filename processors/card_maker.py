@@ -96,9 +96,26 @@ def _fallback_bg(size: int) -> Image.Image:
     return bg
 
 
+def _style(style: str | None) -> str:
+    """인자 또는 CARD_STYLE env (A/B/C/legacy). 기본값 C (2026-12-21 선택). legacy = 기존 1:1 디자인."""
+    import os
+    s = (style or (os.getenv("CARD_STYLE") or "").split("#", 1)[0]).strip().upper() or "C"
+    return s if s in ("A", "B", "C") else "legacy"
+
+
 def make_card(generated_image_path: str | None, title: str,
-              caption: str | None = None) -> str:
-    """카드 이미지를 만들어 media/card_{timestamp}.jpg 로 저장, 경로 반환."""
+              caption: str | None = None, *, style: str | None = None,
+              team_color: str | None = None, category: str | None = None,
+              total: int = 1, lead: str | None = None) -> str:
+    """표지 카드를 만들어 media/ 에 저장, 경로 반환.
+
+    style A/B/C 는 4:5 신규 시안(processors/card_styles.py), 그 외는 기존 1:1 디자인.
+    """
+    st = _style(style)
+    if st != "legacy":
+        from processors import card_styles
+        return card_styles.COVERS[st](generated_image_path, title, team_color,
+                                      category=category, total=total, lead=lead)
     MEDIA_DIR.mkdir(exist_ok=True)
 
     if generated_image_path and Path(generated_image_path).exists():
@@ -197,11 +214,20 @@ def _layout_body(draw, text: str, max_width: int, max_height: int):
 
 
 def make_body_slide(bg_path: str | None, text: str, title: str = "",
-                    index: int = 2, total: int = 2) -> str:
-    """캐러셀 본문 슬라이드: 표지 이미지를 블러·암전한 배경 위에 기사 본문을 얹는다.
+                    index: int = 2, total: int = 2, *, style: str | None = None,
+                    team_color: str | None = None, category: str | None = None,
+                    source: str | None = None, is_last: bool | None = None) -> str:
+    """캐러셀 본문 슬라이드: 표지 이미지를 배경으로 기사 본문을 얹는다.
 
-    bg_path 가 없으면 단색 폴백 배경. media/slide_{timestamp}_{index}.jpg 로 저장, 경로 반환.
+    style A/B/C 는 4:5 신규 시안, 그 외는 기존 1:1(블러 배경). is_last 기본값은 index == total.
+    bg_path 가 없으면 단색 폴백 배경. media/ 에 저장, 경로 반환.
     """
+    st = _style(style)
+    if st != "legacy":
+        from processors import card_styles
+        return card_styles.BODIES[st](bg_path, text, title, index, total, team_color,
+                                      category=category, source=source,
+                                      is_last=(index == total) if is_last is None else is_last)
     MEDIA_DIR.mkdir(exist_ok=True)
     if bg_path and Path(bg_path).exists():
         base = _cover_fit(Image.open(bg_path).convert("RGB"), SIZE)

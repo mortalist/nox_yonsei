@@ -125,16 +125,19 @@ def produce_and_publish(item: dict) -> dict:
 
     # 2) 카드 제작: 표지(한국어 제목 오버레이) + 본문 슬라이드(표지 이미지 블러 배경)
     title = item.get("title") or ""
-    card_path = card_maker.make_card(gen_path, title, item.get("caption"))
     slides = [t for t in _json_list(item.get("slides_json")) if isinstance(t, str) and t.strip()]
     total = 1 + len(slides)
-    slide_paths = [card_maker.make_body_slide(gen_path, t, title, i + 2, total)
+    people = _json_list(item.get("people_json"))
+    look = {"team_color": roster.team_color(people)}  # 뉴스 주체 팀 색 (없으면 매연 레드)
+    from processors import card_styles
+    source = card_styles.source_name(item.get("source"))
+    card_path = card_maker.make_card(gen_path, title, item.get("caption"), total=total, **look)
+    slide_paths = [card_maker.make_body_slide(gen_path, t, title, i + 2, total, source=source, **look)
                    for i, t in enumerate(slides)]
     db.record_media(qid, gen_path, card_path, slide_paths)
 
     # 3) 캡션: 슬라이드가 있는 신규 항목은 해시태그 + @멘션 + AI 고지,
     #    슬라이드 없는 구 항목은 기존 캡션 + AI 고지 (하위호환)
-    people = _json_list(item.get("people_json"))
     if slides:
         caption = build_caption(_json_list(item.get("hashtags_json")), people)
     else:

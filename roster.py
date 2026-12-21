@@ -13,17 +13,17 @@ ig: 공식 Instagram 핸들(@ 없이). **실제 프로필을 열어 확인한 �
 """
 
 TEAMS: dict[str, dict] = {
-    "mclaren":      {"ko": "맥라렌",        "en": "McLaren",      "color": "파파야 오렌지",     "ig": None},
-    "mercedes":     {"ko": "메르세데스",    "en": "Mercedes",     "color": "실버/청록",        "ig": "mercedesamgf1"},
-    "redbull":      {"ko": "레드불 레이싱", "en": "Red Bull",     "color": "네이비/레드",      "ig": "redbullracing"},
-    "ferrari":      {"ko": "페라리",        "en": "Ferrari",      "color": "빨강",            "ig": "scuderiaferrari"},
-    "williams":     {"ko": "윌리엄스",      "en": "Williams",     "color": "파랑",            "ig": None},
-    "racingbulls":  {"ko": "레이싱 불스",   "en": "Racing Bulls", "color": "네이비/화이트",    "ig": None},
-    "astonmartin":  {"ko": "애스턴 마틴",   "en": "Aston Martin", "color": "다크 그린",        "ig": "astonmartinf1"},
-    "haas":         {"ko": "하스",          "en": "Haas",         "color": "화이트/레드/블랙", "ig": "haasf1team"},
-    "audi":         {"ko": "아우디",        "en": "Audi",         "color": "그린/블랙",        "ig": "audif1"},
-    "alpine":       {"ko": "알핀",          "en": "Alpine",       "color": "블루/핑크",        "ig": "alpinef1team"},
-    "cadillac":     {"ko": "캐딜락",        "en": "Cadillac",     "color": "",                "ig": None},
+    "mclaren":      {"ko": "맥라렌",        "en": "McLaren",      "color": "파파야 오렌지",     "hex": "#FF8000", "ig": None},
+    "mercedes":     {"ko": "메르세데스",    "en": "Mercedes",     "color": "실버/청록",        "hex": "#27F4D2", "ig": "mercedesamgf1"},
+    "redbull":      {"ko": "레드불 레이싱", "en": "Red Bull",     "color": "네이비/레드",      "hex": "#4D8BFF", "ig": "redbullracing"},
+    "ferrari":      {"ko": "페라리",        "en": "Ferrari",      "color": "빨강",            "hex": "#E8002D", "ig": "scuderiaferrari"},
+    "williams":     {"ko": "윌리엄스",      "en": "Williams",     "color": "파랑",            "hex": "#64C4FF", "ig": None},
+    "racingbulls":  {"ko": "레이싱 불스",   "en": "Racing Bulls", "color": "네이비/화이트",    "hex": "#6692FF", "ig": None},
+    "astonmartin":  {"ko": "애스턴 마틴",   "en": "Aston Martin", "color": "다크 그린",        "hex": "#2AC792", "ig": "astonmartinf1"},
+    "haas":         {"ko": "하스",          "en": "Haas",         "color": "화이트/레드/블랙", "hex": "#E6002B", "ig": "haasf1team"},
+    "audi":         {"ko": "아우디",        "en": "Audi",         "color": "그린/블랙",        "hex": "#FF2D00", "ig": "audif1"},
+    "alpine":       {"ko": "알핀",          "en": "Alpine",       "color": "블루/핑크",        "hex": "#1CA0FF", "ig": "alpinef1team"},
+    "cadillac":     {"ko": "캐딜락",        "en": "Cadillac",     "color": "",                "hex": "#D0D0D6", "ig": None},
 }
 
 DRIVERS: dict[str, dict] = {
@@ -52,6 +52,20 @@ DRIVERS: dict[str, dict] = {
 }
 
 ALL: dict[str, dict] = {**TEAMS, **DRIVERS}
+
+
+DEFAULT_HEX = "#E10600"  # 매연/F1 레드 — 팀을 특정할 수 없을 때
+
+
+def team_color(keys: list[str] | None) -> str:
+    """뉴스 인물·팀 key 목록 → 카드 액센트 색 (첫 번째로 찾은 팀, 드라이버면 소속 팀).
+    HEX 는 다크 배경용 UI 액센트 (vault `Tech/카드뉴스 디자인 레퍼런스.md` §2.2④)."""
+    for k in keys or []:
+        k = (k or "").strip().lower()
+        team = k if k in TEAMS else DRIVERS.get(k, {}).get("team")
+        if team in TEAMS:
+            return TEAMS[team]["hex"]
+    return DEFAULT_HEX
 
 
 def prompt_block() -> str:

@@ -86,7 +86,8 @@ Graph 게시는 **공개 이미지 URL**이 필요 → 우선순위 `publishers/
 - 캡션 = `publisher_core.build_caption`: 해시태그 줄 + 관련 인물·팀 `@멘션` 줄 + AI 고지. 표지에는 같은 계정을 Graph `user_tags` 로 사진 태그.
 - **IG 핸들은 `roster.py` 에 확인된 것만** (`ig=None` 이면 멘션·태그 생략). AI 는 roster key 만 고르고 `roster.valid_keys` 로 재검증 → 핸들 환각 불가.
 - `graph_api.post_carousel`: 자식 컨테이너(`is_carousel_item`) → 부모(`CAROUSEL`) → `status_code=FINISHED` 대기 → publish. 사진 태그로 표지 컨테이너가 실패하면 태그 없이 재시도, 캐러셀 전체가 실패하면 표지 단독 게시로 폴백(첫 슬라이드 텍스트를 캡션 앞에). `python publishers/graph_api.py --dry-run 표지 s2 [s3] --tag 핸들` 로 게시 없이 검증.
-- `slides_json` 없는 구 큐 항목은 기존처럼 단일 카드 + 기존 캡션. DB 컬럼: `slides_json`/`hashtags_json`/`people_json`/`slide_image_paths`.
+- `slides_json` 없는 구 큐 항목은 기존처럼 단일 카드 + 기존 캡션.
+- **카드 디자인 (2026-12-21~)**: `processors/card_styles.py` 의 4:5(1080x1350) 시안 A/B/C, 운영 기본은 **C (Pit Wall Briefing)** — 포스터형 표지(상단 60% 사진 + 하단 다크 블록 헤드라인) + 오프화이트 본문(본문에 숫자+단위가 있으면 히어로 카드, 볼드 리드인 불릿). 사용자 요청으로 영문 라벨(KEY TAKEAWAY·카테고리·SWIPE·날짜)은 넣지 않는다 — 표기는 '매연' 로고·페이지 번호·`출처 · 매체명`(`card_styles.SOURCE_NAMES`, 애그리게이터는 생략)만. 액센트는 `roster.team_color(people)`(밝은 팀 색은 본문에서 어둡게 보정). `CARD_STYLE=A|B|legacy` 로 전환, 샘플은 `tools/render_design_samples.py`. 디자인 근거: vault `Tech/카드뉴스 디자인 레퍼런스.md`. DB 컬럼: `slides_json`/`hashtags_json`/`people_json`/`slide_image_paths`.
 
 ## 코드 컨벤션 / 주의점
 

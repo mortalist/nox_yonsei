@@ -7,11 +7,13 @@ ig: 공식 Instagram 핸들(@ 없이). **실제 프로필을 열어 확인한 �
     2026-12-21 검증: Antigravity 워커 2회(flash 조사 → sonnet 교차검증, 공식 사이트·Wikidata·언론) +
     기존 후보가 일치한 것만 채택. 엇갈려 보류(None): 콜라핀토(francolapinto/francocolapinto),
     린드블라드(arvid.lindblad/arvidlindblad), 윌리엄스(williamsracing/williamsf1team), 레이싱 불스, 캐딜락.
+    Graph user_tags 로 존재 확인(게시 안 한 컨테이너): mclaren 은 "액세스할 수 없는 사용자"로 태그 불가 → None
+    (넣으면 표지 태그 전체가 실패함). 보류 후보는 양쪽 다 존재해 존재 여부로는 판별 불가.
     팀 대표들은 대부분 개인 계정이 없어 로스터에 넣지 않음.
 """
 
 TEAMS: dict[str, dict] = {
-    "mclaren":      {"ko": "맥라렌",        "en": "McLaren",      "color": "파파야 오렌지",     "ig": "mclaren"},
+    "mclaren":      {"ko": "맥라렌",        "en": "McLaren",      "color": "파파야 오렌지",     "ig": None},
     "mercedes":     {"ko": "메르세데스",    "en": "Mercedes",     "color": "실버/청록",        "ig": "mercedesamgf1"},
     "redbull":      {"ko": "레드불 레이싱", "en": "Red Bull",     "color": "네이비/레드",      "ig": "redbullracing"},
     "ferrari":      {"ko": "페라리",        "en": "Ferrari",      "color": "빨강",            "ig": "scuderiaferrari"},
